@@ -1,0 +1,19 @@
+/build/
+/build-*/
+/.idea/
+/.vscode/
+*.swp
+.DS_Store
+/vendor/
+/manifests/
+/tools/
+/.github/
+/tests/README.md
+
+# Python test/cache artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated dependency analysis outputs
+/docs/
