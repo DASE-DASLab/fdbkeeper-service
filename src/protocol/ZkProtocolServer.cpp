@@ -316,6 +316,13 @@ std::string zkDigestId(const std::string & user, const std::string & pass)
     return user + ":" + base64Encode(binary);
 }
 
+std::string sessionIdHex(int64_t sid)
+{
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(sid));
+    return std::string(buf);
+}
+
 bool parseSchemeId(const std::string & token, std::string & scheme, std::string & id)
 {
     const auto pos = token.find(':');
@@ -1261,16 +1268,30 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
         {
             std::lock_guard lock(metadata_mutex);
             for (const auto & [sid, ip] : session_client_ips)
-                body += "sid=0x" + std::to_string(static_cast<unsigned long long>(sid)) + " ip=" + ip + "\n";
+                body += "sid=0x" + sessionIdHex(sid) + " ip=" + ip + "\n";
             if (body.empty())
                 body = "No client connections\n";
         }
         else if (first_u32 == kSrvrCmd)
         {
+            std::function<int64_t(const std::string &)> count_nodes = [&](const std::string & path) -> int64_t
+            {
+                const auto listed = backend->list(path, zk::ListRequestType::ALL);
+                if (listed.error != zk::Error::ZOK)
+                    return 0;
+                int64_t total = 1;
+                for (const auto & child : listed.names)
+                {
+                    const std::string child_path = (path == "/") ? "/" + child : path + "/" + child;
+                    total += count_nodes(child_path);
+                }
+                return total;
+            };
+            const int64_t node_count = count_nodes("/");
             body =
                 "Zookeeper version: fdbkeeper-service\n"
                 "Mode: " + server_state + "\n"
-                "Node count: unknown\n";
+                "Node count: " + std::to_string(node_count) + "\n";
         }
         else if (first_u32 == kWchsCmd)
         {
@@ -1286,25 +1307,25 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
             std::lock_guard lock(watch_mutex);
             for (const auto & [sid, paths] : data_watch_paths_by_session)
             {
-                body += "0x" + std::to_string(static_cast<unsigned long long>(sid)) + "\n";
+                body += "0x" + sessionIdHex(sid) + "\n";
                 for (const auto & p : paths)
                     body += "\t" + p + "\n";
             }
             for (const auto & [sid, paths] : child_watch_paths_by_session)
             {
-                body += "0x" + std::to_string(static_cast<unsigned long long>(sid)) + "\n";
+                body += "0x" + sessionIdHex(sid) + "\n";
                 for (const auto & p : paths)
                     body += "\t" + p + " [child]\n";
             }
             for (const auto & [sid, paths] : persistent_watch_paths_by_session)
             {
-                body += "0x" + std::to_string(static_cast<unsigned long long>(sid)) + "\n";
+                body += "0x" + sessionIdHex(sid) + "\n";
                 for (const auto & p : paths)
                     body += "\t" + p + " [persistent]\n";
             }
             for (const auto & [sid, paths] : persistent_recursive_watch_paths_by_session)
             {
-                body += "0x" + std::to_string(static_cast<unsigned long long>(sid)) + "\n";
+                body += "0x" + sessionIdHex(sid) + "\n";
                 for (const auto & p : paths)
                     body += "\t" + p + " [persistent_recursive]\n";
             }
@@ -1318,25 +1339,25 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
             {
                 body += path + "\n";
                 for (const auto sid : sessions)
-                    body += "\t0x" + std::to_string(static_cast<unsigned long long>(sid)) + "\n";
+                    body += "\t0x" + sessionIdHex(sid) + "\n";
             }
             for (const auto & [path, sessions] : child_watches_by_path)
             {
                 body += path + " [child]\n";
                 for (const auto sid : sessions)
-                    body += "\t0x" + std::to_string(static_cast<unsigned long long>(sid)) + "\n";
+                    body += "\t0x" + sessionIdHex(sid) + "\n";
             }
             for (const auto & [path, sessions] : persistent_watches_by_path)
             {
                 body += path + " [persistent]\n";
                 for (const auto sid : sessions)
-                    body += "\t0x" + std::to_string(static_cast<unsigned long long>(sid)) + "\n";
+                    body += "\t0x" + sessionIdHex(sid) + "\n";
             }
             for (const auto & [path, sessions] : persistent_recursive_watches_by_path)
             {
                 body += path + " [persistent_recursive]\n";
                 for (const auto sid : sessions)
-                    body += "\t0x" + std::to_string(static_cast<unsigned long long>(sid)) + "\n";
+                    body += "\t0x" + sessionIdHex(sid) + "\n";
             }
             if (body.empty())
                 body = "No watches\n";
@@ -3187,7 +3208,10 @@ int ZkProtocolServer::handleRequestPacket(
                 || type == kOpSimpleList
                 || type == kOpList
                 || type == kOpFilteredList
-                || type == kOpCheckWatches;
+                || type == kOpCheck
+                || type == kOpCheckNotExists
+                || type == kOpCheckWatches
+                || type == kOpSync;
         };
 
         while (true)
@@ -3929,13 +3953,29 @@ int ZkProtocolServer::handleRequestPacket(
     {
         if (atomic_multi_defer_commit && atomic_multi_started)
         {
-            (void)backend->commitAtomic();
+            if (!backend->commitAtomic())
+            {
+                error = zk::Error::ZCONNECTIONLOSS;
+                rollback_replication_log_to_mark();
+                pending_watch_events.clear();
+                payload.clear();
+                if (getNodeRole() == NodeRole::Leader)
+                    replication_force_snapshot.store(true);
+            }
             atomic_multi_started = false;
             atomic_multi_defer_commit = false;
         }
-        if (atomic_single_started)
+        if (error == zk::Error::ZOK && atomic_single_started)
         {
-            (void)backend->commitAtomic();
+            if (!backend->commitAtomic())
+            {
+                error = zk::Error::ZCONNECTIONLOSS;
+                rollback_replication_log_to_mark();
+                pending_watch_events.clear();
+                payload.clear();
+                if (getNodeRole() == NodeRole::Leader)
+                    replication_force_snapshot.store(true);
+            }
             atomic_single_started = false;
         }
     }
