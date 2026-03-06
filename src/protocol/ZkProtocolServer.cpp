@@ -5710,8 +5710,8 @@ bool ZkProtocolServer::sendReplicationSnapshotToPeer(const std::string & endpoin
     if (fd < 0)
         return false;
     timeval tv{};
-    tv.tv_sec = 0;
-    tv.tv_usec = 300 * 1000;
+    tv.tv_sec = 1;
+    tv.tv_usec = 500 * 1000;
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -5869,8 +5869,8 @@ bool ZkProtocolServer::sendReplicationDeltaToPeer(const std::string & endpoint)
     if (fd < 0)
         return false;
     timeval tv{};
-    tv.tv_sec = 0;
-    tv.tv_usec = 300 * 1000;
+    tv.tv_sec = 1;
+    tv.tv_usec = 500 * 1000;
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 

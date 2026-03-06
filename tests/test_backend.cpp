@@ -23,6 +23,21 @@ int main()
     }
 
     {
+        auto r = bk.create("/a//b", "v", false, false, false, 0);
+        check(r.error == zk::Error::ZBADARGUMENTS, "reject double-slash path");
+    }
+
+    {
+        auto r = bk.create("/.", "v", false, false, false, 0);
+        check(r.error == zk::Error::ZBADARGUMENTS, "reject dot path segment");
+    }
+
+    {
+        auto r = bk.create("/..", "v", false, false, false, 0);
+        check(r.error == zk::Error::ZBADARGUMENTS, "reject dotdot path segment");
+    }
+
+    {
         auto r = bk.get("/a");
         check(r.error == zk::Error::ZOK, "get /a");
         check(r.data == "v1", "get /a data");

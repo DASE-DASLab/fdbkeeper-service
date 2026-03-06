@@ -193,6 +193,16 @@ std::string keyForMeta(const std::string & prefix, const std::string & key)
 {
     return prefix + "__meta__/" + key;
 }
+
+fdb_error_t waitFutureError(FDBFuture * f)
+{
+    if (!f)
+        return 1;
+    const auto wait_err = fdb_future_block_until_ready(f);
+    if (wait_err != 0)
+        return wait_err;
+    return fdb_future_get_error(f);
+}
 } // namespace
 
 namespace zk
@@ -232,6 +242,11 @@ FdbCapiKeeperBackend::~FdbCapiKeeperBackend()
     std::unique_ptr<std::thread> thread_to_join;
     {
         std::lock_guard lock(mutex);
+        if (atomic_tr)
+        {
+            fdb_transaction_destroy(atomic_tr);
+            atomic_tr = nullptr;
+        }
         if (db)
         {
             fdb_database_destroy(db);
@@ -260,8 +275,35 @@ bool FdbCapiKeeperBackend::validPath(const std::string & path)
 {
     if (path.empty() || path[0] != '/')
         return false;
-    if (path.size() > 1 && path.back() == '/')
+    if (path.size() == 1)
+        return true;
+    if (path.back() == '/')
         return false;
+
+    for (char ch : path)
+    {
+        if (ch == '\0')
+            return false;
+    }
+
+    size_t start = 1;
+    while (start < path.size())
+    {
+        size_t end = path.find('/', start);
+        if (end == std::string::npos)
+            end = path.size();
+
+        const size_t len = end - start;
+        if (len == 0)
+            return false;
+        if (len == 1 && path[start] == '.')
+            return false;
+        if (len == 2 && path[start] == '.' && path[start + 1] == '.')
+            return false;
+
+        start = end + 1;
+    }
+
     return true;
 }
 
@@ -400,6 +442,9 @@ void FdbCapiKeeperBackend::applyTransactionOptions(FDBTransaction * tr) const
 
 Error FdbCapiKeeperBackend::readValue(const std::string & key, bool & present, std::string & value)
 {
+    if (atomic_tr)
+        return readValueInTransaction(atomic_tr, key, present, value);
+
     FDBTransaction * tr = nullptr;
     if (fdb_database_create_transaction(db, &tr) != 0)
         return Error::ZSYSTEMERROR;
@@ -435,6 +480,15 @@ Error FdbCapiKeeperBackend::readValue(const std::string & key, bool & present, s
 
 Error FdbCapiKeeperBackend::writeValue(const std::string & key, const std::string & value)
 {
+    if (atomic_tr)
+    {
+        fdb_transaction_set(
+            atomic_tr,
+            reinterpret_cast<const uint8_t *>(key.data()), static_cast<int>(key.size()),
+            reinterpret_cast<const uint8_t *>(value.data()), static_cast<int>(value.size()));
+        return Error::ZOK;
+    }
+
     FDBTransaction * tr = nullptr;
     if (fdb_database_create_transaction(db, &tr) != 0)
         return Error::ZSYSTEMERROR;
@@ -455,6 +509,12 @@ Error FdbCapiKeeperBackend::writeValue(const std::string & key, const std::strin
 
 Error FdbCapiKeeperBackend::clearValue(const std::string & key)
 {
+    if (atomic_tr)
+    {
+        fdb_transaction_clear(atomic_tr, reinterpret_cast<const uint8_t *>(key.data()), static_cast<int>(key.size()));
+        return Error::ZOK;
+    }
+
     FDBTransaction * tr = nullptr;
     if (fdb_database_create_transaction(db, &tr) != 0)
         return Error::ZSYSTEMERROR;
@@ -473,6 +533,18 @@ Error FdbCapiKeeperBackend::clearValue(const std::string & key)
 Error FdbCapiKeeperBackend::readAllByPrefix(const std::string & prefix, std::unordered_map<std::string, std::string> & out)
 {
     out.clear();
+
+    if (atomic_tr)
+    {
+        std::vector<std::pair<std::string, std::string>> rows;
+        const Error e = getRangeInTransaction(atomic_tr, prefix, rangeEndForPrefix(prefix), 0, rows);
+        if (e != Error::ZOK)
+            return e;
+        out.reserve(rows.size());
+        for (auto & kv : rows)
+            out.emplace(std::move(kv.first), std::move(kv.second));
+        return Error::ZOK;
+    }
 
     FDBTransaction * tr = nullptr;
     if (fdb_database_create_transaction(db, &tr) != 0)
@@ -518,62 +590,189 @@ Error FdbCapiKeeperBackend::readAllByPrefix(const std::string & prefix, std::uno
     return Error::ZOK;
 }
 
+Error FdbCapiKeeperBackend::runTransactionWithRetry(const std::function<Error(FDBTransaction *)> & body)
+{
+    if (atomic_tr)
+        return body(atomic_tr);
+
+    FDBTransaction * tr = nullptr;
+    if (fdb_database_create_transaction(db, &tr) != 0)
+        return Error::ZSYSTEMERROR;
+    applyTransactionOptions(tr);
+
+    for (;;)
+    {
+        const Error body_error = body(tr);
+        if (body_error != Error::ZOK)
+        {
+            fdb_transaction_destroy(tr);
+            return body_error;
+        }
+
+        FDBFuture * commit_future = fdb_transaction_commit(tr);
+        const fdb_error_t commit_err = waitFutureError(commit_future);
+        fdb_future_destroy(commit_future);
+        if (commit_err == 0)
+        {
+            fdb_transaction_destroy(tr);
+            return Error::ZOK;
+        }
+
+        FDBFuture * retry_future = fdb_transaction_on_error(tr, commit_err);
+        const fdb_error_t retry_err = waitFutureError(retry_future);
+        fdb_future_destroy(retry_future);
+        if (retry_err != 0)
+        {
+            fdb_transaction_destroy(tr);
+            return toError(commit_err);
+        }
+    }
+}
+
+Error FdbCapiKeeperBackend::readValueInTransaction(FDBTransaction * tr, const std::string & key, bool & present, std::string & value)
+{
+    if (!tr)
+        return Error::ZSYSTEMERROR;
+
+    FDBFuture * f = fdb_transaction_get(tr, reinterpret_cast<const uint8_t *>(key.data()), static_cast<int>(key.size()), 0);
+    const fdb_error_t read_err = waitFutureError(f);
+    if (read_err != 0)
+    {
+        fdb_future_destroy(f);
+        return toError(read_err);
+    }
+
+    fdb_bool_t exists = 0;
+    const uint8_t * ptr = nullptr;
+    int len = 0;
+    if (fdb_future_get_value(f, &exists, &ptr, &len) != 0)
+    {
+        fdb_future_destroy(f);
+        return Error::ZSYSTEMERROR;
+    }
+
+    present = exists;
+    value.clear();
+    if (present)
+        value.assign(reinterpret_cast<const char *>(ptr), static_cast<size_t>(len));
+    fdb_future_destroy(f);
+    return Error::ZOK;
+}
+
+Error FdbCapiKeeperBackend::getRangeInTransaction(
+    FDBTransaction * tr,
+    const std::string & begin,
+    const std::string & end,
+    int limit,
+    std::vector<std::pair<std::string, std::string>> & out)
+{
+    if (!tr)
+        return Error::ZSYSTEMERROR;
+
+    FDBFuture * f = fdb_transaction_get_range(
+        tr,
+        reinterpret_cast<const uint8_t *>(begin.data()), static_cast<int>(begin.size()), 0, 1,
+        reinterpret_cast<const uint8_t *>(end.data()), static_cast<int>(end.size()), 0, 1,
+        limit, 0, FDB_STREAMING_MODE_WANT_ALL, 1, 1, 0);
+    const fdb_error_t range_err = waitFutureError(f);
+    if (range_err != 0)
+    {
+        fdb_future_destroy(f);
+        return toError(range_err);
+    }
+
+    const FDBKeyValue * kvs = nullptr;
+    int count = 0;
+    fdb_bool_t more = 0;
+    if (fdb_future_get_keyvalue_array(f, &kvs, &count, &more) != 0)
+    {
+        fdb_future_destroy(f);
+        return Error::ZSYSTEMERROR;
+    }
+    (void)more;
+
+    out.clear();
+    out.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i)
+    {
+        const auto & kv = kvs[i];
+        out.emplace_back(
+            std::string(reinterpret_cast<const char *>(kv.key), static_cast<size_t>(kv.key_length)),
+            std::string(reinterpret_cast<const char *>(kv.value), static_cast<size_t>(kv.value_length)));
+    }
+
+    fdb_future_destroy(f);
+    return Error::ZOK;
+}
+
+Error FdbCapiKeeperBackend::bumpZxidInTransaction(FDBTransaction * tr, int64_t & next_zxid)
+{
+    const std::string zxid_key = keyForMeta(key_prefix, "sys:stat:zxid");
+    bool zx_present = false;
+    std::string zx_raw;
+    Error e = readValueInTransaction(tr, zxid_key, zx_present, zx_raw);
+    if (e != Error::ZOK)
+        return e;
+
+    int64_t cur = 1;
+    if (zx_present)
+    {
+        try
+        {
+            cur = std::stoll(zx_raw);
+        }
+        catch (...)
+        {
+            cur = 1;
+        }
+    }
+    next_zxid = cur + 1;
+    const std::string raw = std::to_string(next_zxid);
+    fdb_transaction_set(
+        tr,
+        reinterpret_cast<const uint8_t *>(zxid_key.data()),
+        static_cast<int>(zxid_key.size()),
+        reinterpret_cast<const uint8_t *>(raw.data()),
+        static_cast<int>(raw.size()));
+    return Error::ZOK;
+}
+
 bool FdbCapiKeeperBackend::beginAtomic()
 {
     std::lock_guard lock(mutex);
     if (initIfNeeded() != Error::ZOK)
         return false;
-
-    std::unordered_map<std::string, std::string> snap;
-    if (readAllByPrefix(key_prefix, snap) != Error::ZOK)
+    if (atomic_tr)
         return false;
-    snapshot = std::move(snap);
+    if (fdb_database_create_transaction(db, &atomic_tr) != 0)
+    {
+        atomic_tr = nullptr;
+        return false;
+    }
+    applyTransactionOptions(atomic_tr);
     return true;
 }
 
 bool FdbCapiKeeperBackend::commitAtomic()
 {
     std::lock_guard lock(mutex);
-    snapshot.reset();
-    return true;
+    if (!atomic_tr)
+        return false;
+    FDBFuture * f = fdb_transaction_commit(atomic_tr);
+    const fdb_error_t err = waitFutureError(f);
+    fdb_future_destroy(f);
+    fdb_transaction_destroy(atomic_tr);
+    atomic_tr = nullptr;
+    return err == 0;
 }
 
 bool FdbCapiKeeperBackend::rollbackAtomic()
 {
     std::lock_guard lock(mutex);
-    if (!snapshot.has_value())
+    if (!atomic_tr)
         return false;
-    if (initIfNeeded() != Error::ZOK)
-        return false;
-
-    FDBTransaction * tr = nullptr;
-    if (fdb_database_create_transaction(db, &tr) != 0)
-        return false;
-    applyTransactionOptions(tr);
-
-    const std::string end = rangeEndForPrefix(key_prefix);
-    fdb_transaction_clear_range(
-        tr,
-        reinterpret_cast<const uint8_t *>(key_prefix.data()), static_cast<int>(key_prefix.size()),
-        reinterpret_cast<const uint8_t *>(end.data()), static_cast<int>(end.size()));
-
-    for (const auto & [k, v] : *snapshot)
-    {
-        fdb_transaction_set(
-            tr,
-            reinterpret_cast<const uint8_t *>(k.data()), static_cast<int>(k.size()),
-            reinterpret_cast<const uint8_t *>(v.data()), static_cast<int>(v.size()));
-    }
-
-    Error wait_error = Error::ZOK;
-    FDBFuture * f = fdb_transaction_commit(tr);
-    const bool ok = waitFutureOk(f, wait_error);
-    fdb_future_destroy(f);
-    fdb_transaction_destroy(tr);
-    if (!ok)
-        return false;
-
-    snapshot.reset();
+    fdb_transaction_destroy(atomic_tr);
+    atomic_tr = nullptr;
     return true;
 }
 
@@ -602,143 +801,118 @@ CreateResult FdbCapiKeeperBackend::create(
     out.error = initIfNeeded();
     if (out.error != Error::ZOK)
         return out;
-
-    if (path != "/")
+    std::string created_path;
+    out.error = runTransactionWithRetry([&](FDBTransaction * tr) -> Error
     {
-        const std::string parent = parentPath(path);
-        bool parent_present = false;
-        std::string parent_raw;
-        out.error = readValue(keyForPath(key_prefix, parent), parent_present, parent_raw);
-        if (out.error != Error::ZOK)
-            return out;
-        if (!parent_present)
+        std::string path_to_create = path;
+        if (path != "/")
         {
-            out.error = Error::ZNONODE;
-            return out;
+            const std::string parent = parentPath(path);
+            bool parent_present = false;
+            std::string parent_raw;
+            Error e = readValueInTransaction(tr, keyForPath(key_prefix, parent), parent_present, parent_raw);
+            if (e != Error::ZOK)
+                return e;
+            if (!parent_present)
+                return Error::ZNONODE;
+
+            bool parent_ephemeral = false;
+            int64_t parent_owner = 0;
+            int32_t parent_version = 0;
+            std::string parent_data;
+            decodeNodeValue(parent_raw, parent_ephemeral, parent_owner, parent_version, parent_data);
+            (void)parent_owner;
+            (void)parent_version;
+            (void)parent_data;
+            if (parent_ephemeral)
+                return Error::ZNOCHILDRENFOREPHEMERALS;
         }
 
-        bool parent_ephemeral = false;
-        int64_t parent_owner = 0;
-        int32_t parent_version = 0;
-        std::string parent_data;
-        decodeNodeValue(parent_raw, parent_ephemeral, parent_owner, parent_version, parent_data);
-        (void)parent_version;
-        (void)parent_owner;
-        if (parent_ephemeral)
+        if (is_sequential && path_to_create != "/")
         {
-            out.error = Error::ZNOCHILDRENFOREPHEMERALS;
-            return out;
-        }
-    }
+            const std::string seq_key = keyForMeta(key_prefix, "sys:seq:" + parentPath(path_to_create));
+            bool seq_present = false;
+            std::string seq_raw;
+            Error e = readValueInTransaction(tr, seq_key, seq_present, seq_raw);
+            if (e != Error::ZOK)
+                return e;
 
-    std::string path_to_create = path;
-    if (is_sequential && path_to_create != "/")
-    {
-        const std::string seq_key = keyForMeta(key_prefix, "sys:seq:" + parentPath(path_to_create));
-        bool seq_present = false;
-        std::string seq_raw;
-        out.error = readValue(seq_key, seq_present, seq_raw);
-        if (out.error != Error::ZOK)
-            return out;
-        uint32_t seq = 0;
-        if (seq_present)
-        {
-            try
+            uint32_t seq = 0;
+            if (seq_present)
             {
-                seq = static_cast<uint32_t>(std::stoul(seq_raw));
+                try
+                {
+                    seq = static_cast<uint32_t>(std::stoul(seq_raw));
+                }
+                catch (...)
+                {
+                    seq = 0;
+                }
             }
-            catch (...)
-            {
-                seq = 0;
-            }
+
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%010u", seq);
+            path_to_create += buf;
+            const std::string next_seq = std::to_string(static_cast<uint64_t>(seq) + 1);
+            fdb_transaction_set(
+                tr,
+                reinterpret_cast<const uint8_t *>(seq_key.data()),
+                static_cast<int>(seq_key.size()),
+                reinterpret_cast<const uint8_t *>(next_seq.data()),
+                static_cast<int>(next_seq.size()));
         }
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), "%010u", seq);
-        path_to_create += buf;
-        out.error = writeValue(seq_key, std::to_string(static_cast<uint64_t>(seq) + 1));
-        if (out.error != Error::ZOK)
-            return out;
-    }
 
-    const std::string key = keyForPath(key_prefix, path_to_create);
-    bool present = false;
-    std::string old;
-    out.error = readValue(key, present, old);
-    if (out.error != Error::ZOK)
-        return out;
-
-    if (present && !ignore_exists)
-    {
-        out.error = Error::ZNODEEXISTS;
-        return out;
-    }
-
-    if (present && ignore_exists)
-    {
-        out.path_created = path_to_create;
-        return out;
-    }
-
-    auto alloc_zxid = [&]() -> std::pair<Error, int64_t>
-    {
-        bool zx_present = false;
-        std::string zx_raw;
-        Error e = readValue(keyForMeta(key_prefix, "sys:stat:zxid"), zx_present, zx_raw);
+        const std::string key = keyForPath(key_prefix, path_to_create);
+        bool present = false;
+        std::string old;
+        Error e = readValueInTransaction(tr, key, present, old);
         if (e != Error::ZOK)
-            return {e, 0};
-        int64_t cur = 1;
-        if (zx_present)
+            return e;
+        if (present && !ignore_exists)
+            return Error::ZNODEEXISTS;
+        if (present && ignore_exists)
         {
-            try
-            {
-                cur = std::stoll(zx_raw);
-            }
-            catch (...)
-            {
-                cur = 1;
-            }
+            created_path = path_to_create;
+            return Error::ZOK;
         }
-        const int64_t next = cur + 1;
-        e = writeValue(keyForMeta(key_prefix, "sys:stat:zxid"), std::to_string(next));
+
+        int64_t zx = 0;
+        e = bumpZxidInTransaction(tr, zx);
         if (e != Error::ZOK)
-            return {e, 0};
-        return {Error::ZOK, next};
-    };
+            return e;
 
-    const auto [zx_err, zx] = alloc_zxid();
-    if (zx_err != Error::ZOK)
-    {
-        out.error = zx_err;
-        return out;
-    }
+        zk::Stat node_stat;
+        node_stat.ctime = nowMs();
+        node_stat.mtime = node_stat.ctime;
+        node_stat.czxid = zx;
+        node_stat.mzxid = zx;
+        node_stat.pzxid = zx;
+        node_stat.version = 0;
+        node_stat.cversion = 0;
+        node_stat.aversion = 0;
+        node_stat.numChildren = 0;
+        node_stat.dataLength = static_cast<int32_t>(data.size());
+        node_stat.ephemeralOwner = is_ephemeral ? session_id : 0;
 
-    zk::Stat node_stat;
-    node_stat.ctime = nowMs();
-    node_stat.mtime = node_stat.ctime;
-    node_stat.czxid = zx;
-    node_stat.mzxid = zx;
-    node_stat.pzxid = zx;
-    node_stat.version = 0;
-    node_stat.cversion = 0;
-    node_stat.aversion = 0;
-    node_stat.numChildren = 0;
-    node_stat.dataLength = static_cast<int32_t>(data.size());
-    node_stat.ephemeralOwner = is_ephemeral ? session_id : 0;
+        const std::string node_raw = encodeNodeValue(is_ephemeral, is_ephemeral ? session_id : 0, 0, data, &node_stat);
+        fdb_transaction_set(
+            tr,
+            reinterpret_cast<const uint8_t *>(key.data()),
+            static_cast<int>(key.size()),
+            reinterpret_cast<const uint8_t *>(node_raw.data()),
+            static_cast<int>(node_raw.size()));
 
-    out.error = writeValue(key, encodeNodeValue(is_ephemeral, is_ephemeral ? session_id : 0, 0, data, &node_stat));
-    if (out.error != Error::ZOK)
-        return out;
-
-    if (path_to_create != "/")
-    {
-        const std::string parent = parentPath(path_to_create);
-        bool parent_present = false;
-        std::string parent_raw;
-        out.error = readValue(keyForPath(key_prefix, parent), parent_present, parent_raw);
-        if (out.error != Error::ZOK)
-            return out;
-        if (parent_present)
+        if (path_to_create != "/")
         {
+            const std::string parent = parentPath(path_to_create);
+            bool parent_present = false;
+            std::string parent_raw;
+            e = readValueInTransaction(tr, keyForPath(key_prefix, parent), parent_present, parent_raw);
+            if (e != Error::ZOK)
+                return e;
+            if (!parent_present)
+                return Error::ZNONODE;
+
             bool parent_ephemeral = false;
             int64_t parent_owner = 0;
             int32_t parent_version = 0;
@@ -751,15 +925,23 @@ CreateResult FdbCapiKeeperBackend::create(
             parent_stat.dataLength = static_cast<int32_t>(parent_data.size());
             parent_stat.version = parent_version;
             parent_stat.ephemeralOwner = parent_ephemeral ? parent_owner : 0;
-            out.error = writeValue(
-                keyForPath(key_prefix, parent),
-                encodeNodeValue(parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat));
-            if (out.error != Error::ZOK)
-                return out;
-        }
-    }
 
-    out.path_created = path_to_create;
+            const std::string parent_key = keyForPath(key_prefix, parent);
+            const std::string parent_new_raw = encodeNodeValue(parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat);
+            fdb_transaction_set(
+                tr,
+                reinterpret_cast<const uint8_t *>(parent_key.data()),
+                static_cast<int>(parent_key.size()),
+                reinterpret_cast<const uint8_t *>(parent_new_raw.data()),
+                static_cast<int>(parent_new_raw.size()));
+        }
+
+        created_path = path_to_create;
+        return Error::ZOK;
+    });
+
+    if (out.error == Error::ZOK)
+        out.path_created = created_path;
     return out;
 }
 
@@ -775,142 +957,76 @@ RemoveResult FdbCapiKeeperBackend::remove(const std::string & path, int32_t vers
     out.error = initIfNeeded();
     if (out.error != Error::ZOK)
         return out;
-
-    const std::string key = keyForPath(key_prefix, path);
-    bool present = false;
-    std::string old;
-    out.error = readValue(key, present, old);
-    if (out.error != Error::ZOK)
-        return out;
-    if (!present)
+    out.error = runTransactionWithRetry([&](FDBTransaction * tr) -> Error
     {
-        out.error = Error::ZNONODE;
-        return out;
-    }
-    bool is_ephemeral = false;
-    int64_t owner_session_id = 0;
-    int32_t cur_version = 0;
-    std::string node_data;
-    zk::Stat node_stat;
-    decodeNodeValue(old, is_ephemeral, owner_session_id, cur_version, node_data, &node_stat);
-    (void)is_ephemeral;
-    (void)owner_session_id;
-    (void)node_data;
-
-    if (version >= 0 && cur_version != version)
-    {
-        out.error = Error::ZBADVERSION;
-        return out;
-    }
-
-    const std::string scan_prefix = (path == "/") ? (key_prefix + "/") : (key_prefix + path + "/");
-    const std::string scan_end = rangeEndForPrefix(scan_prefix);
-    FDBTransaction * tr = nullptr;
-    if (fdb_database_create_transaction(db, &tr) != 0)
-    {
-        out.error = Error::ZSYSTEMERROR;
-        return out;
-    }
-    applyTransactionOptions(tr);
-
-    Error wait_error = Error::ZOK;
-    FDBFuture * f = fdb_transaction_get_range(
-        tr,
-        reinterpret_cast<const uint8_t *>(scan_prefix.data()), static_cast<int>(scan_prefix.size()), 0, 1,
-        reinterpret_cast<const uint8_t *>(scan_end.data()), static_cast<int>(scan_end.size()), 0, 1,
-        1, 0, FDB_STREAMING_MODE_WANT_ALL, 1, 1, 0);
-    if (!waitFutureOk(f, wait_error))
-    {
-        fdb_future_destroy(f);
-        fdb_transaction_destroy(tr);
-        out.error = wait_error;
-        return out;
-    }
-
-    const FDBKeyValue * kvs = nullptr;
-    int count = 0;
-    fdb_bool_t more = 0;
-    if (fdb_future_get_keyvalue_array(f, &kvs, &count, &more) != 0)
-    {
-        (void)kvs;
-        (void)more;
-        fdb_future_destroy(f);
-        fdb_transaction_destroy(tr);
-        out.error = Error::ZSYSTEMERROR;
-        return out;
-    }
-
-    fdb_future_destroy(f);
-    fdb_transaction_destroy(tr);
-
-    if (count > 0)
-    {
-        out.error = Error::ZNOTEMPTY;
-        return out;
-    }
-
-    auto alloc_zxid = [&]() -> std::pair<Error, int64_t>
-    {
-        bool zx_present = false;
-        std::string zx_raw;
-        Error e = readValue(keyForMeta(key_prefix, "sys:stat:zxid"), zx_present, zx_raw);
+        const std::string key = keyForPath(key_prefix, path);
+        bool present = false;
+        std::string old;
+        Error e = readValueInTransaction(tr, key, present, old);
         if (e != Error::ZOK)
-            return {e, 0};
-        int64_t cur = 1;
-        if (zx_present)
+            return e;
+        if (!present)
+            return Error::ZNONODE;
+
+        bool is_ephemeral = false;
+        int64_t owner_session_id = 0;
+        int32_t cur_version = 0;
+        std::string node_data;
+        decodeNodeValue(old, is_ephemeral, owner_session_id, cur_version, node_data);
+        (void)is_ephemeral;
+        (void)owner_session_id;
+        (void)node_data;
+        if (version >= 0 && cur_version != version)
+            return Error::ZBADVERSION;
+
+        const std::string scan_prefix = (path == "/") ? (key_prefix + "/") : (key_prefix + path + "/");
+        const std::string scan_end = rangeEndForPrefix(scan_prefix);
+        std::vector<std::pair<std::string, std::string>> children;
+        e = getRangeInTransaction(tr, scan_prefix, scan_end, 1, children);
+        if (e != Error::ZOK)
+            return e;
+        if (!children.empty())
+            return Error::ZNOTEMPTY;
+
+        int64_t zx = 0;
+        e = bumpZxidInTransaction(tr, zx);
+        if (e != Error::ZOK)
+            return e;
+
+        fdb_transaction_clear(tr, reinterpret_cast<const uint8_t *>(key.data()), static_cast<int>(key.size()));
+
+        const std::string parent = parentPath(path);
+        bool parent_present = false;
+        std::string parent_raw;
+        e = readValueInTransaction(tr, keyForPath(key_prefix, parent), parent_present, parent_raw);
+        if (e != Error::ZOK)
+            return e;
+        if (parent_present)
         {
-            try
-            {
-                cur = std::stoll(zx_raw);
-            }
-            catch (...)
-            {
-                cur = 1;
-            }
+            bool parent_ephemeral = false;
+            int64_t parent_owner = 0;
+            int32_t parent_version = 0;
+            std::string parent_data;
+            zk::Stat parent_stat;
+            decodeNodeValue(parent_raw, parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat);
+            parent_stat.cversion += 1;
+            parent_stat.numChildren = std::max<int32_t>(0, parent_stat.numChildren - 1);
+            parent_stat.pzxid = zx;
+            parent_stat.dataLength = static_cast<int32_t>(parent_data.size());
+            parent_stat.version = parent_version;
+            parent_stat.ephemeralOwner = parent_ephemeral ? parent_owner : 0;
+
+            const std::string parent_key = keyForPath(key_prefix, parent);
+            const std::string parent_new_raw = encodeNodeValue(parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat);
+            fdb_transaction_set(
+                tr,
+                reinterpret_cast<const uint8_t *>(parent_key.data()),
+                static_cast<int>(parent_key.size()),
+                reinterpret_cast<const uint8_t *>(parent_new_raw.data()),
+                static_cast<int>(parent_new_raw.size()));
         }
-        const int64_t next = cur + 1;
-        e = writeValue(keyForMeta(key_prefix, "sys:stat:zxid"), std::to_string(next));
-        if (e != Error::ZOK)
-            return {e, 0};
-        return {Error::ZOK, next};
-    };
-    const auto [zx_err, zx] = alloc_zxid();
-    if (zx_err != Error::ZOK)
-    {
-        out.error = zx_err;
-        return out;
-    }
-
-    out.error = clearValue(key);
-    if (out.error != Error::ZOK)
-        return out;
-
-    const std::string parent = parentPath(path);
-    bool parent_present = false;
-    std::string parent_raw;
-    out.error = readValue(keyForPath(key_prefix, parent), parent_present, parent_raw);
-    if (out.error != Error::ZOK)
-        return out;
-    if (parent_present)
-    {
-        bool parent_ephemeral = false;
-        int64_t parent_owner = 0;
-        int32_t parent_version = 0;
-        std::string parent_data;
-        zk::Stat parent_stat;
-        decodeNodeValue(parent_raw, parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat);
-        parent_stat.cversion += 1;
-        parent_stat.numChildren = std::max<int32_t>(0, parent_stat.numChildren - 1);
-        parent_stat.pzxid = zx;
-        parent_stat.dataLength = static_cast<int32_t>(parent_data.size());
-        parent_stat.version = parent_version;
-        parent_stat.ephemeralOwner = parent_ephemeral ? parent_owner : 0;
-        out.error = writeValue(
-            keyForPath(key_prefix, parent),
-            encodeNodeValue(parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat));
-        if (out.error != Error::ZOK)
-            return out;
-    }
+        return Error::ZOK;
+    });
     return out;
 }
 
@@ -1000,74 +1116,50 @@ SetResult FdbCapiKeeperBackend::set(const std::string & path, const std::string 
     out.error = initIfNeeded();
     if (out.error != Error::ZOK)
         return out;
-
-    bool present = false;
-    std::string old;
-    out.error = readValue(keyForPath(key_prefix, path), present, old);
-    if (out.error != Error::ZOK)
-        return out;
-    if (!present)
+    zk::Stat final_stat;
+    out.error = runTransactionWithRetry([&](FDBTransaction * tr) -> Error
     {
-        out.error = Error::ZNONODE;
-        return out;
-    }
-
-    bool is_ephemeral = false;
-    int64_t owner_session_id = 0;
-    int32_t cur_version = 0;
-    std::string prev_data;
-    zk::Stat node_stat;
-    decodeNodeValue(old, is_ephemeral, owner_session_id, cur_version, prev_data, &node_stat);
-
-    if (version >= 0 && cur_version != version)
-    {
-        out.error = Error::ZBADVERSION;
-        return out;
-    }
-
-    auto alloc_zxid = [&]() -> std::pair<Error, int64_t>
-    {
-        bool zx_present = false;
-        std::string zx_raw;
-        Error e = readValue(keyForMeta(key_prefix, "sys:stat:zxid"), zx_present, zx_raw);
+        bool present = false;
+        std::string old;
+        Error e = readValueInTransaction(tr, keyForPath(key_prefix, path), present, old);
         if (e != Error::ZOK)
-            return {e, 0};
-        int64_t cur = 1;
-        if (zx_present)
-        {
-            try
-            {
-                cur = std::stoll(zx_raw);
-            }
-            catch (...)
-            {
-                cur = 1;
-            }
-        }
-        const int64_t next = cur + 1;
-        e = writeValue(keyForMeta(key_prefix, "sys:stat:zxid"), std::to_string(next));
-        if (e != Error::ZOK)
-            return {e, 0};
-        return {Error::ZOK, next};
-    };
-    const auto [zx_err, zx] = alloc_zxid();
-    if (zx_err != Error::ZOK)
-    {
-        out.error = zx_err;
-        return out;
-    }
+            return e;
+        if (!present)
+            return Error::ZNONODE;
 
-    const int32_t next_version = cur_version + 1;
-    node_stat.version = next_version;
-    node_stat.dataLength = static_cast<int32_t>(data.size());
-    node_stat.mtime = nowMs();
-    node_stat.mzxid = zx;
-    node_stat.ephemeralOwner = is_ephemeral ? owner_session_id : 0;
-    out.error = writeValue(keyForPath(key_prefix, path), encodeNodeValue(is_ephemeral, owner_session_id, next_version, data, &node_stat));
+        bool is_ephemeral = false;
+        int64_t owner_session_id = 0;
+        int32_t cur_version = 0;
+        std::string prev_data;
+        zk::Stat node_stat;
+        decodeNodeValue(old, is_ephemeral, owner_session_id, cur_version, prev_data, &node_stat);
+        if (version >= 0 && cur_version != version)
+            return Error::ZBADVERSION;
+
+        int64_t zx = 0;
+        e = bumpZxidInTransaction(tr, zx);
+        if (e != Error::ZOK)
+            return e;
+
+        const int32_t next_version = cur_version + 1;
+        node_stat.version = next_version;
+        node_stat.dataLength = static_cast<int32_t>(data.size());
+        node_stat.mtime = nowMs();
+        node_stat.mzxid = zx;
+        node_stat.ephemeralOwner = is_ephemeral ? owner_session_id : 0;
+        const std::string updated = encodeNodeValue(is_ephemeral, owner_session_id, next_version, data, &node_stat);
+        const std::string key = keyForPath(key_prefix, path);
+        fdb_transaction_set(
+            tr,
+            reinterpret_cast<const uint8_t *>(key.data()),
+            static_cast<int>(key.size()),
+            reinterpret_cast<const uint8_t *>(updated.data()),
+            static_cast<int>(updated.size()));
+        final_stat = node_stat;
+        return Error::ZOK;
+    });
     if (out.error == Error::ZOK)
-    {
-        out.stat = node_stat;
-    }
+        out.stat = final_stat;
     return out;
 }
 
@@ -1221,23 +1313,38 @@ ListResult FdbCapiKeeperBackend::list(const std::string & path, ListRequestType 
 
 CheckResult FdbCapiKeeperBackend::check(const std::string & path, int32_t version, bool not_exists)
 {
-    auto g = get(path);
+    std::lock_guard lock(mutex);
+    if (!validPath(path))
+        return {.error = Error::ZBADARGUMENTS};
+    const Error init = initIfNeeded();
+    if (init != Error::ZOK)
+        return {.error = init};
+
+    bool present = false;
+    std::string raw;
+    const Error read = readValue(keyForPath(key_prefix, path), present, raw);
+    if (read != Error::ZOK)
+        return {.error = read};
+
+    if (!present)
+        return {.error = not_exists ? Error::ZOK : Error::ZNONODE};
+
+    bool is_ephemeral = false;
+    int64_t owner_session_id = 0;
+    int32_t cur_version = 0;
+    std::string data;
+    decodeNodeValue(raw, is_ephemeral, owner_session_id, cur_version, data);
+    (void)is_ephemeral;
+    (void)owner_session_id;
+    (void)data;
+
     if (not_exists)
     {
-        if (g.error == Error::ZNONODE)
-            return {.error = Error::ZOK};
-        if (g.error == Error::ZOK)
-        {
-            if (version < 0 || g.stat.version == version)
-                return {.error = Error::ZNODEEXISTS};
-            return {.error = Error::ZOK};
-        }
-        return {.error = g.error};
+        if (version < 0 || cur_version == version)
+            return {.error = Error::ZNODEEXISTS};
+        return {.error = Error::ZOK};
     }
-
-    if (g.error != Error::ZOK)
-        return {.error = g.error};
-    if (version >= 0 && g.stat.version != version)
+    if (version >= 0 && cur_version != version)
         return {.error = Error::ZBADVERSION};
     return {.error = Error::ZOK};
 }
@@ -1378,58 +1485,101 @@ void FdbCapiKeeperBackend::onSessionClosed(int64_t session_id)
     fdb_future_destroy(f);
     fdb_transaction_destroy(tr);
 
-    auto alloc_zxid = [&]() -> std::pair<Error, int64_t>
+    static constexpr size_t kCleanupBatch = 128;
+    for (size_t begin = 0; begin < to_clear.size(); begin += kCleanupBatch)
     {
-        bool zx_present = false;
-        std::string zx_raw;
-        Error e = readValue(keyForMeta(key_prefix, "sys:stat:zxid"), zx_present, zx_raw);
-        if (e != Error::ZOK)
-            return {e, 0};
-        int64_t cur = 1;
-        if (zx_present)
+        const size_t end = std::min(to_clear.size(), begin + kCleanupBatch);
+        (void)runTransactionWithRetry([&](FDBTransaction * txn) -> Error
         {
-            try
+            bool zx_present = false;
+            std::string zx_raw;
+            Error e = readValueInTransaction(txn, keyForMeta(key_prefix, "sys:stat:zxid"), zx_present, zx_raw);
+            if (e != Error::ZOK)
+                return e;
+            int64_t zx = 1;
+            if (zx_present)
             {
-                cur = std::stoll(zx_raw);
+                try
+                {
+                    zx = std::stoll(zx_raw);
+                }
+                catch (...)
+                {
+                    zx = 1;
+                }
             }
-            catch (...)
-            {
-                cur = 1;
-            }
-        }
-        const int64_t next = cur + 1;
-        e = writeValue(keyForMeta(key_prefix, "sys:stat:zxid"), std::to_string(next));
-        if (e != Error::ZOK)
-            return {e, 0};
-        return {Error::ZOK, next};
-    };
 
-    for (const auto & path : to_clear)
-    {
-        const auto [zx_err, zx] = alloc_zxid();
-        if (zx_err != Error::ZOK)
-            break;
-        (void)clearValue(keyForPath(key_prefix, path));
-        const std::string parent = parentPath(path);
-        bool parent_present = false;
-        std::string parent_raw;
-        if (readValue(keyForPath(key_prefix, parent), parent_present, parent_raw) != Error::ZOK || !parent_present)
-            continue;
-        bool parent_ephemeral = false;
-        int64_t parent_owner = 0;
-        int32_t parent_version = 0;
-        std::string parent_data;
-        zk::Stat parent_stat;
-        decodeNodeValue(parent_raw, parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat);
-        parent_stat.cversion += 1;
-        parent_stat.numChildren = std::max<int32_t>(0, parent_stat.numChildren - 1);
-        parent_stat.pzxid = zx;
-        parent_stat.version = parent_version;
-        parent_stat.dataLength = static_cast<int32_t>(parent_data.size());
-        parent_stat.ephemeralOwner = parent_ephemeral ? parent_owner : 0;
-        (void)writeValue(
-            keyForPath(key_prefix, parent),
-            encodeNodeValue(parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat));
+            for (size_t i = begin; i < end; ++i)
+            {
+                const std::string & path = to_clear[i];
+                const std::string key = keyForPath(key_prefix, path);
+
+                bool present = false;
+                std::string raw;
+                e = readValueInTransaction(txn, key, present, raw);
+                if (e != Error::ZOK)
+                    return e;
+                if (!present)
+                    continue;
+
+                bool is_ephemeral = false;
+                int64_t owner_session_id = 0;
+                int32_t version = 0;
+                std::string data;
+                decodeNodeValue(raw, is_ephemeral, owner_session_id, version, data);
+                if (!is_ephemeral || owner_session_id != session_id)
+                    continue;
+
+                ++zx;
+                fdb_transaction_clear(txn, reinterpret_cast<const uint8_t *>(key.data()), static_cast<int>(key.size()));
+                const std::string acl_key = keyForMeta(key_prefix, "acl:" + path);
+                const std::string aclv_key = keyForMeta(key_prefix, "aclv:" + path);
+                const std::string ctr_key = keyForMeta(key_prefix, "ctr:" + path);
+                fdb_transaction_clear(txn, reinterpret_cast<const uint8_t *>(acl_key.data()), static_cast<int>(acl_key.size()));
+                fdb_transaction_clear(txn, reinterpret_cast<const uint8_t *>(aclv_key.data()), static_cast<int>(aclv_key.size()));
+                fdb_transaction_clear(txn, reinterpret_cast<const uint8_t *>(ctr_key.data()), static_cast<int>(ctr_key.size()));
+
+                const std::string parent = parentPath(path);
+                bool parent_present = false;
+                std::string parent_raw;
+                e = readValueInTransaction(txn, keyForPath(key_prefix, parent), parent_present, parent_raw);
+                if (e != Error::ZOK)
+                    return e;
+                if (!parent_present)
+                    continue;
+
+                bool parent_ephemeral = false;
+                int64_t parent_owner = 0;
+                int32_t parent_version = 0;
+                std::string parent_data;
+                zk::Stat parent_stat;
+                decodeNodeValue(parent_raw, parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat);
+                parent_stat.cversion += 1;
+                parent_stat.numChildren = std::max<int32_t>(0, parent_stat.numChildren - 1);
+                parent_stat.pzxid = zx;
+                parent_stat.version = parent_version;
+                parent_stat.dataLength = static_cast<int32_t>(parent_data.size());
+                parent_stat.ephemeralOwner = parent_ephemeral ? parent_owner : 0;
+                const std::string parent_key = keyForPath(key_prefix, parent);
+                const std::string updated_parent = encodeNodeValue(parent_ephemeral, parent_owner, parent_version, parent_data, &parent_stat);
+                fdb_transaction_set(
+                    txn,
+                    reinterpret_cast<const uint8_t *>(parent_key.data()),
+                    static_cast<int>(parent_key.size()),
+                    reinterpret_cast<const uint8_t *>(updated_parent.data()),
+                    static_cast<int>(updated_parent.size()));
+            }
+
+            const std::string zxid_key = keyForMeta(key_prefix, "sys:stat:zxid");
+            const std::string zxid_value = std::to_string(zx);
+            fdb_transaction_set(
+                txn,
+                reinterpret_cast<const uint8_t *>(zxid_key.data()),
+                static_cast<int>(zxid_key.size()),
+                reinterpret_cast<const uint8_t *>(zxid_value.data()),
+                static_cast<int>(zxid_value.size()));
+            return Error::ZOK;
+        });
     }
 }
 

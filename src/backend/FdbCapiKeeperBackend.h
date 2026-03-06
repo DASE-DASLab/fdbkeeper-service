@@ -6,6 +6,7 @@
 
 #include <foundationdb/fdb_c.h>
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -49,13 +50,13 @@ private:
     std::mutex mutex;
     std::string cluster_file;
     std::string key_prefix = "fdbkeeper-service/";
-    int64_t transaction_timeout_ms = 1000;
+    int64_t transaction_timeout_ms = 5000;
     int64_t transaction_retry_limit = 0;
 
     FDBDatabase * db = nullptr;
     bool network_started = false;
     std::unique_ptr<std::thread> network_thread;
-    std::optional<std::unordered_map<std::string, std::string>> snapshot;
+    FDBTransaction * atomic_tr = nullptr;
 
     static std::string keyForPath(const std::string & prefix, const std::string & path);
     static bool validPath(const std::string & path);
@@ -69,6 +70,15 @@ private:
     Error writeValue(const std::string & key, const std::string & value);
     Error clearValue(const std::string & key);
     Error readAllByPrefix(const std::string & prefix, std::unordered_map<std::string, std::string> & out);
+    Error runTransactionWithRetry(const std::function<Error(FDBTransaction *)> & body);
+    Error readValueInTransaction(FDBTransaction * tr, const std::string & key, bool & present, std::string & value);
+    Error getRangeInTransaction(
+        FDBTransaction * tr,
+        const std::string & begin,
+        const std::string & end,
+        int limit,
+        std::vector<std::pair<std::string, std::string>> & out);
+    Error bumpZxidInTransaction(FDBTransaction * tr, int64_t & next_zxid);
 };
 
 } // namespace zk

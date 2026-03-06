@@ -21,8 +21,35 @@ bool InMemoryKeeperBackend::isValidPath(const std::string & path)
 {
     if (path.empty() || path[0] != '/')
         return false;
-    if (path.size() > 1 && path.back() == '/')
+    if (path.size() == 1)
+        return true;
+    if (path.back() == '/')
         return false;
+
+    for (char ch : path)
+    {
+        if (ch == '\0')
+            return false;
+    }
+
+    size_t start = 1;
+    while (start < path.size())
+    {
+        size_t end = path.find('/', start);
+        if (end == std::string::npos)
+            end = path.size();
+
+        const size_t len = end - start;
+        if (len == 0)
+            return false;
+        if (len == 1 && path[start] == '.')
+            return false;
+        if (len == 2 && path[start] == '.' && path[start + 1] == '.')
+            return false;
+
+        start = end + 1;
+    }
+
     return true;
 }
 
@@ -543,7 +570,12 @@ void InMemoryKeeperBackend::onSessionClosed(int64_t session_id)
 
     std::sort(ephemeral_nodes.begin(), ephemeral_nodes.end());
     for (const auto & path : ephemeral_nodes)
+    {
+        metadata.erase("acl:" + path);
+        metadata.erase("aclv:" + path);
+        metadata.erase("ctr:" + path);
         removeNodeInternal(path, nextZxid());
+    }
 }
 
 } // namespace zk

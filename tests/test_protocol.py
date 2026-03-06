@@ -703,6 +703,11 @@ def run_extended_4lw(binary: str, port: int, backend: str, env: dict) -> None:
                     out = recv_all(sock).decode("utf-8", errors="ignore")
                     if expected:
                         assert expected in out, f"{cmd!r} output mismatch: {out!r}"
+                        if cmd == b"srvr":
+                            assert "Node count: " in out
+                            node_count_line = [line for line in out.splitlines() if line.startswith("Node count: ")]
+                            assert node_count_line, f"{cmd!r} missing node count line: {out!r}"
+                            assert node_count_line[0].split(": ", 1)[1].isdigit()
                     elif cmd == b"csnp":
                         assert out.strip().isdigit(), f"{cmd!r} output mismatch: {out!r}"
                     else:
@@ -711,6 +716,48 @@ def run_extended_4lw(binary: str, port: int, backend: str, env: dict) -> None:
                 rc = proc.wait(timeout=5)
                 if rc != 0:
                     raise RuntimeError(f"server exited with code {rc} in 4lw test ({cmd!r})")
+
+
+def run_4lw_session_id_hex_format(binary: str, port: int, backend: str, env: dict) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        ready = os.path.join(td, "ready")
+        proc = start_server(binary, port, ready, backend, env, once=False)
+        try:
+            wait_ready(ready)
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                sid = do_handshake(sock)
+                sid_hex = format(sid, "x")
+
+                send_req(sock, 8840, 1, pack_str("/sid_hex") + pack_str("v") + struct.pack(">i", 0) + struct.pack(">i", 0))
+                xid, _zxid, err, _body = recv_resp(sock)
+                assert xid == 8840 and err == 0
+
+                send_req(sock, 8841, 4, pack_str("/sid_hex") + b"\x01")
+                xid, _zxid, err, _body = recv_resp(sock)
+                assert xid == 8841 and err == 0
+
+                send_req(sock, 8842, 8, pack_str("/") + b"\x01")
+                xid, _zxid, err, _body = recv_resp(sock)
+                assert xid == 8842 and err == 0
+
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                s.sendall(b"cons")
+                out = recv_all(s).decode("utf-8", errors="ignore")
+                assert f"sid=0x{sid_hex}" in out
+
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                s.sendall(b"wchc")
+                out = recv_all(s).decode("utf-8", errors="ignore")
+                assert f"0x{sid_hex}" in out
+
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                s.sendall(b"wchp")
+                out = recv_all(s).decode("utf-8", errors="ignore")
+                assert "/sid_hex" in out
+                assert f"\t0x{sid_hex}" in out
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 def run_handshake_ping_and_close(binary: str, port: int, backend: str, env: dict) -> None:
@@ -2371,6 +2418,33 @@ def run_crud(binary: str, port: int, backend: str, env: dict) -> None:
                 xid, _zxid, err, _body = recv_resp(sock)
                 assert xid == 22 and err == -8  # ZBADARGUMENTS
 
+                # multi-read should accept read-only check/checkNotExists/sync sub-ops
+                m_read_extended = b"".join(
+                    [
+                        pack_multi_sub(13, pack_str("/a") + struct.pack(">i", -1)),
+                        pack_multi_sub(501, pack_str("/missing_mr") + struct.pack(">i", -1)),
+                        pack_multi_sub(9, pack_str("/a")),
+                        pack_multi_end(),
+                    ]
+                )
+                send_req(sock, 23, 22, m_read_extended)
+                xid, _zxid, err, body = recv_resp(sock)
+                assert xid == 23 and err == 0
+                off = 0
+                op, done, suberr = struct.unpack_from(">i?i", body, off)
+                assert op == 13 and done is False and suberr == 0
+                off += 9
+                op, done, suberr = struct.unpack_from(">i?i", body, off)
+                assert op == 501 and done is False and suberr == 0
+                off += 9
+                op, done, suberr = struct.unpack_from(">i?i", body, off)
+                assert op == 9 and done is False and suberr == 0
+                off += 9
+                synced_path, off = unpack_str(body, off)
+                assert synced_path == "/a"
+                op, done, suberr = struct.unpack_from(">i?i", body, off)
+                assert op == -1 and done is True and suberr == -1
+
                 # remove /a
                 send_req(sock, 6, 2, pack_str("/a") + struct.pack(">i", -1))
                 xid, _zxid, err, body = recv_resp(sock)
@@ -2497,6 +2571,16 @@ def run_multi_session(binary: str, port: int, backend: str, env: dict) -> None:
                 send_req(sock1, 313, 1, create_ephemeral)
                 xid, _zxid, err, _ = recv_resp(sock1)
                 assert xid == 313 and err == 0
+
+                # create ephemeral with digest ACL to ensure ACL metadata is also purged on session close
+                send_req(sock1, 323, 100, struct.pack(">i", 0) + pack_str("digest") + pack_str("ephem:pw"))
+                xid, _zxid, err, _ = recv_resp(sock1)
+                assert xid == 323 and err == 0
+                did = digest_acl_id("ephem", "pw")
+                acl_digest = struct.pack(">i", 1) + struct.pack(">i", 1) + pack_str("digest") + pack_str(did)
+                send_req(sock1, 324, 1, pack_str("/ephem_acl") + pack_str("v") + acl_digest + struct.pack(">i", 1))
+                xid, _zxid, err, _ = recv_resp(sock1)
+                assert xid == 324 and err == 0
                 close_req = struct.pack(">ii", 0x7FFFFFFF, -11)
                 sock1.sendall(struct.pack(">i", len(close_req)) + close_req)
 
@@ -2510,6 +2594,18 @@ def run_multi_session(binary: str, port: int, backend: str, env: dict) -> None:
                         break
                     if time.time() - start > 2.0:
                         raise AssertionError(f"ephemeral cleanup timeout: err={err}")
+                    time.sleep(0.05)
+
+                # stale ACL metadata on deleted ephemeral nodes can incorrectly turn ZNONODE into ZNOAUTH.
+                start_acl = time.time()
+                while True:
+                    send_req(sock2, 325, 3, pack_str("/ephem_acl") + b"\x00")
+                    xid, _zxid, err, body = recv_resp(sock2)
+                    assert xid == 325
+                    if err == -101 and body == b"":
+                        break
+                    if time.time() - start_acl > 2.0:
+                        raise AssertionError(f"ephemeral ACL cleanup timeout: err={err}")
                     time.sleep(0.05)
 
                 close_req = struct.pack(">ii", 0x7FFFFFFF, -11)
@@ -2599,6 +2695,7 @@ def main() -> int:
             "reconnect": args.base_port + 42,
             "auth_failover_resume": args.base_port + 43,
             "ext4lw": args.base_port + 12,
+            "sid_hex_4lw": args.base_port + 44,
             "handshake": args.base_port + 1,
             "handshake_ro": args.base_port + 13,
             "handshake_clamp": args.base_port + 14,
@@ -2633,6 +2730,7 @@ def main() -> int:
             "reconnect": find_free_port(),
             "auth_failover_resume": find_free_port(),
             "ext4lw": find_free_port(),
+            "sid_hex_4lw": find_free_port(),
             "handshake": find_free_port(),
             "handshake_ro": find_free_port(),
             "handshake_clamp": find_free_port(),
@@ -2671,6 +2769,7 @@ def main() -> int:
     run_session_reconnect(args.binary, ports["reconnect"], args.backend, fresh_env("reconnect"))
     run_session_auth_failover_resume(args.binary, ports["auth_failover_resume"], args.backend, fresh_env("auth_failover_resume"))
     run_extended_4lw(args.binary, ports["ext4lw"], args.backend, fresh_env("ext4lw"))
+    run_4lw_session_id_hex_format(args.binary, ports["sid_hex_4lw"], args.backend, fresh_env("sid_hex_4lw"))
     run_handshake_ping_and_close(args.binary, ports["handshake"], args.backend, fresh_env("handshake"))
     run_handshake_readonly(args.binary, ports["handshake_ro"], args.backend, fresh_env("handshake_ro"))
     run_handshake_timeout_clamp(args.binary, ports["handshake_clamp"], args.backend, fresh_env("handshake_clamp"))
