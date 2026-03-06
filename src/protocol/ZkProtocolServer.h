@@ -37,6 +37,8 @@ public:
         std::string ready_file;
         std::string backend_type = "memory";
         int fail_op_num = 0;
+        int http_control_port = 0;
+        int prometheus_port = 0;
     };
 
     explicit ZkProtocolServer(Options options);
@@ -92,12 +94,14 @@ private:
     std::atomic<int64_t> total_requests{0};
     std::atomic<int64_t> total_errors{0};
     std::atomic<int64_t> total_watch_notifications{0};
+    std::atomic<int64_t> state_changing_inflight{0};
     mutable std::mutex state_machine_mutex;
     mutable std::mutex peers_mutex;
     mutable std::mutex replication_mutex;
     struct ReplicationEntry
     {
         int64_t idx = 0;
+        int64_t term = 0;
         std::string line;
     };
     std::vector<ReplicationEntry> replication_log;
@@ -132,8 +136,13 @@ private:
     std::unordered_map<int64_t, int64_t> session_last_persist_ms;
 
     int setupListener();
+    int setupAuxListener(int & fd, int port);
     int acceptAndServe();
     int serveConnection(int client_fd, std::string client_ip);
+    void auxHttpAcceptLoop(int listen_fd, bool metrics_mode);
+    void serveAuxHttpConnection(int client_fd, bool metrics_mode);
+    std::string buildPrometheusMetrics() const;
+    std::string buildReadinessJson() const;
 
     int handleRequestPacket(
         int64_t session_id,
@@ -203,7 +212,7 @@ private:
     bool sendLeaderHeartbeatToPeer(const std::string & endpoint, int64_t & peer_term) const;
     bool requestVoteFromPeer(const std::string & endpoint, int64_t term, const std::string & candidate_id, int64_t & peer_term) const;
     bool runElectionRound();
-    bool replicateToWriteQuorum();
+    bool replicateToWriteQuorum(bool allow_snapshot_fallback = true);
     bool replicatePrepareToWriteQuorum(const std::string & txid, const std::vector<std::string> & ops);
     bool replicateDecisionToWriteQuorum(const std::string & txid, bool commit);
     void replicateDecisionBestEffort(const std::string & txid, bool commit);
@@ -218,7 +227,7 @@ private:
     bool sendReplicationDeltaToPeer(const std::string & endpoint);
     bool sendReplicationSnapshotToPeer(const std::string & endpoint) const;
     void loadPersistedReplicationLog();
-    void persistReplicationEntry(int64_t idx, const std::string & line);
+    void persistReplicationEntry(int64_t idx, int64_t term, const std::string & line);
     void truncatePersistedReplicationLogFrom(int64_t start_idx);
     void purgePersistedReplicationLogBefore(int64_t keep_from_idx);
     void setPeerEndpoints(std::vector<std::string> peers);
@@ -229,6 +238,9 @@ private:
     void loadPersistedSessions();
     void loadPersistedSessionAuth();
     void reloadPersistedSessionsAndAuth();
+    void recoverPendingFollower2pcTransactions();
+    void gcFollower2pcState();
+    void recoverCoordinator2pcTransactions();
     void ensureKeeperSystemNodes();
     void persistSessionState(int64_t session_id, int32_t timeout_ms, const std::array<uint8_t, 16> & passwd, int64_t last_touch_ms = 0, bool replicate = true);
     void persistSessionAuthState(int64_t session_id);

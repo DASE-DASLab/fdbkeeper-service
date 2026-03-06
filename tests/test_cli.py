@@ -69,6 +69,25 @@ def pack_str(s: str) -> bytes:
     return struct.pack(">i", len(b)) + b
 
 
+def http_get(host: str, port: int, path: str) -> tuple[str, str]:
+    with socket.create_connection((host, port), timeout=2) as sock:
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("utf-8")
+        sock.sendall(req)
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    text = data.decode("utf-8", errors="ignore")
+    head, _, body = text.partition("\r\n\r\n")
+    return head, body
+
+
 def test_bad_backend(binary: str) -> None:
     p = subprocess.run([binary, "--backend", "bad", "--once"], capture_output=True, text=True)
     if p.returncode == 0:
@@ -240,6 +259,59 @@ def test_config_file_loading_and_cli_override(binary: str) -> None:
             p2.wait(timeout=5)
 
 
+def test_http_readiness_and_metrics(binary: str) -> None:
+    zk_port = find_free_port()
+    http_port = find_free_port()
+    prom_port = find_free_port()
+    with tempfile.TemporaryDirectory() as td:
+        ready = os.path.join(td, "ready")
+        proc = subprocess.Popen(
+            [
+                binary,
+                "--port",
+                str(zk_port),
+                "--http-control-port",
+                str(http_port),
+                "--prometheus-port",
+                str(prom_port),
+                "--ready-file",
+                ready,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_ready(ready)
+            deadline = time.time() + 5.0
+            last_exc = None
+            while time.time() < deadline:
+                try:
+                    head, body = http_get("127.0.0.1", http_port, "/readyz")
+                    if "200 OK" in head and "\"status\":\"ok\"" in body and "\"backend\":\"memory\"" in body:
+                        break
+                except Exception as ex:
+                    last_exc = ex
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError(f"http readiness endpoint not ready: {last_exc}")
+
+            head, body = http_get("127.0.0.1", prom_port, "/metrics")
+            if "200 OK" not in head:
+                raise RuntimeError(f"prometheus endpoint failed: {head}")
+            for marker in ("fdbkeeper_up 1", "fdbkeeper_requests_total", "fdbkeeper_role{role="):
+                if marker not in body:
+                    raise RuntimeError(f"missing prometheus marker {marker!r}: {body}")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate(timeout=5)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True)
@@ -249,6 +321,7 @@ def main() -> int:
     port = args.port if args.port > 0 else find_free_port()
     test_bad_backend(args.binary)
     test_config_file_loading_and_cli_override(args.binary)
+    test_http_readiness_and_metrics(args.binary)
     test_fdb_backend_path(args.binary, port)
     return 0
 

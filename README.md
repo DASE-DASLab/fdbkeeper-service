@@ -3,10 +3,6 @@
 ## What this project is doing
 `fdbkeeper-service` is a standalone keeper service, focused on making protocol and operational behavior independently buildable, testable, and deployable.
 
-Current engineering direction:
-- Keep ZooKeeper protocol compatibility and operational observability available in a standalone binary.
-- Support both `memory` mode (fast local validation) and `fdb` mode (real FoundationDB-backed execution).
-- Keep parity-oriented regression tests running in CI while continuing migration and hardening work.
 
 ## Prerequisites
 - C++20 compiler (`clang++` or `g++`)
@@ -130,6 +126,7 @@ Common commands:
 ./build/fdbkeeper-service --backend fdb
 ./build/fdbkeeper-service --backend memory --fail-op 4
 ./build/fdbkeeper-service --bind-host 0.0.0.0 --port 9181 --session-timeout-ms 30000
+./build/fdbkeeper-service --http-control-port 9182 --prometheus-port 9183
 ```
 
 Run with explicit config file:
@@ -140,6 +137,10 @@ Run with explicit config file:
 `--backend` values:
 - `memory`: in-process test backend (default).
 - `fdb`: FoundationDB backend path. Requires this binary to be built with `-DFDBKEEPER_ENABLE_FDB_C_API=ON` and available `fdb_c`; otherwise startup fails fast with an explicit error.
+
+Optional HTTP endpoints:
+- `--http-control-port <n>`: enables lightweight readiness/control HTTP endpoint on `GET /ready`, `GET /readyz`, `GET /health`, `GET /ping`, plus `GET /metrics`.
+- `--prometheus-port <n>`: exposes Prometheus-style metrics on `GET /metrics`.
 
 Run with explicit cluster file:
 ```bash
@@ -153,6 +154,10 @@ Run a minimal leader/follower pair for replication checks:
 ./build/fdbkeeper-service --node-role follower --port 9182 --peers 127.0.0.1:9181
 ```
 
+Role behavior notes:
+- `--node-role standalone` + non-empty `--peers`: automatic election/failover enabled.
+- `--node-role leader|follower`: automatic election loop is disabled; role transitions are controlled by explicit 4lw commands (`rqld` / `ydld`).
+
 Optional FDB backend fail-fast tuning:
 ```bash
 export FDBKEEPER_FDB_TIMEOUT_MS=3000
@@ -164,21 +169,46 @@ Optional FDB keyspace isolation (useful for multi-tenant tests):
 export FDBKEEPER_KEY_PREFIX=fdbkeeper-service/my-isolated-prefix/
 ```
 
-## Replication Observability
-When running with peers (for example `--node-role leader --peers 127.0.0.1:9182`), use 4lw commands to inspect replication health.
+## 4lw Commands
+The service supports these 4lw commands:
+- `ruok`, `mntr`, `stat`, `isro`, `conf`, `cons`, `srvr`
+- `wchs`, `wchc`, `wchp`
+- `envi`, `dump`, `srst`, `crst`, `dirs`, `rcvr`
+- `apiv`, `csnp`, `lgif`, `raft`
+- `rqld`, `ydld`, `rclc`, `clrs`, `ftfl`
 
-`raft` now includes:
+Notes:
+- `rqld`/`ydld` are operational role-control commands.
+- `ftfl` reports keeper feature flags (`multi_read`, `filtered_list`, `check_not_exists`, `create_if_not_exists`, `create_ttl`, persistent watch features, etc).
+
+## Replication Observability
+When running with peers (for example `--node-role leader --peers 127.0.0.1:9182`), `raft` includes:
 - `replication_log_size`: in-memory delta-log entry count.
 - `replication_next_idx`: next local delta index.
 - `replication_peer_count`: number of peers with tracked replicated index.
 - `replication_peer_min_idx` / `replication_peer_max_idx`: replicated-index spread across peers.
 - `replication_force_snapshot`: `1` means next replication cycle will force snapshot fallback.
 
-`lgif` now includes:
+`lgif` includes:
 - `replication_log_size`
 - `replication_next_idx`
 
-Replication transport behavior:
-- Leader prefers delta replication and falls back to snapshot on failure.
-- Follower returns `er` (not `ok`) if delta application fails, so leader can detect failure and retry with snapshot.
-- State-changing requests use a 2-phase replication path (`tx_prepare` -> local commit -> `tx_commit`/`tx_abort`) before acknowledging success.
+## 2PC Replication Modes
+Default mode (recommended for production):
+- Environment variable `FDBKEEPER_2PC_LOG_COMMIT` is unset.
+- Leader uses explicit follower RPC rounds (`tx_prepare` + `tx_commit/tx_abort`) before success response.
+
+Optional log-encoded mode:
+- Set `FDBKEEPER_2PC_LOG_COMMIT=1`.
+- Prepare/decision are encoded in replication log entries (`2p` records).
+- During in-flight foreground write transactions, quorum replication uses bounded retries and disables snapshot fallback for those decision-critical rounds, preventing stale-snapshot quorum acknowledgements.
+
+## Environment Variables
+- `FDB_CLUSTER_FILE`: cluster file path for `--backend fdb`.
+- `FDBKEEPER_KEY_PREFIX`: backend keyspace prefix isolation.
+- `FDBKEEPER_FDB_TIMEOUT_MS`: FDB operation timeout in milliseconds.
+- `FDBKEEPER_FDB_RETRY_LIMIT`: retry count for FDB backend operations.
+- `FDBKEEPER_SUPER_DIGEST`: super-user digest id for ACL bypass.
+- `FDBKEEPER_AVAILABILITY_ZONE`: value published under `/keeper/availability_zone`.
+- `FDBKEEPER_2PC_LOG_COMMIT`: enable log-encoded 2PC mode.
+- `FDBKEEPER_DEBUG_ERRORS`, `FDBKEEPER_DEBUG_2PC`: debug logging toggles.

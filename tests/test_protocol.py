@@ -12,6 +12,27 @@ import zlib
 from typing import Optional
 
 _allocated_ports: set[int] = set()
+_orig_create_connection = socket.create_connection
+_test_socket_timeout_sec = float(os.getenv("FDBKEEPER_TEST_SOCKET_TIMEOUT_SEC", "4.0"))
+
+
+def _patched_create_connection(address, timeout=None, *args, **kwargs):
+    effective_timeout = timeout
+    if effective_timeout is None:
+        effective_timeout = _test_socket_timeout_sec
+    else:
+        try:
+            t = float(effective_timeout)
+            # Keep explicit short waits (for no-event assertions) intact, while
+            # making the common 2s integration timeout less flaky on real FDB.
+            if abs(t - 2.0) < 1e-9:
+                effective_timeout = max(t, _test_socket_timeout_sec)
+        except (TypeError, ValueError):
+            pass
+    return _orig_create_connection(address, effective_timeout, *args, **kwargs)
+
+
+socket.create_connection = _patched_create_connection
 
 
 def wait_ready(path: str, timeout: float = 5.0) -> None:

@@ -103,6 +103,8 @@ bool loadConfigFile(
     int & peer_heartbeat_ms,
     std::string & backend,
     int & fail_op_num,
+    int & http_control_port,
+    int & prometheus_port,
     std::string & err)
 {
     std::ifstream ifs(path);
@@ -157,6 +159,8 @@ bool loadConfigFile(
         || !parse_int("leader_lease_ms", leader_lease_ms)
         || !parse_int("peer_heartbeat_ms", peer_heartbeat_ms)
         || !parse_int("fail_op", fail_op_num)
+        || !parse_int("http_control_port", http_control_port)
+        || !parse_int("prometheus_port", prometheus_port)
         || !parse_bool("read_only", read_only)
         || !parse_bool("reject_handshake", reject_handshake)
         || !parse_bool("auto_demote_on_lease_expiry", auto_demote_on_lease_expiry))
@@ -177,7 +181,7 @@ void printHelp(const char * argv0)
     std::cout
         << "fdbkeeper-service\\n"
         << "Usage: " << argv0
-        << " [--help] [--version] [--config <path>] [--port <n>] [--bind-host <ipv4>] [--session-timeout-ms <n>] [--min-session-timeout-ms <n>] [--max-session-timeout-ms <n>] [--read-only] [--node-role <standalone|leader|follower>] [--reject-handshake] [--leader-lease-ms <n>] [--auto-demote-on-lease-expiry <true|false>] [--peers <host:port,...>] [--peer-heartbeat-ms <n>] [--once] [--ready-file <path>] [--backend <memory|fdb>] [--fail-op <opnum>]\\n"
+        << " [--help] [--version] [--config <path>] [--port <n>] [--bind-host <ipv4>] [--session-timeout-ms <n>] [--min-session-timeout-ms <n>] [--max-session-timeout-ms <n>] [--read-only] [--node-role <standalone|leader|follower>] [--reject-handshake] [--leader-lease-ms <n>] [--auto-demote-on-lease-expiry <true|false>] [--peers <host:port,...>] [--peer-heartbeat-ms <n>] [--once] [--ready-file <path>] [--backend <memory|fdb>] [--fail-op <opnum>] [--http-control-port <n>] [--prometheus-port <n>]\\n"
         << "\\n"
         << "Standalone ZooKeeper-compatible keeper service with memory/FDB backends.\\n";
 }
@@ -202,6 +206,8 @@ int main(int argc, char ** argv)
     std::string ready_file;
     std::string backend = "memory";
     int fail_op_num = 0;
+    int http_control_port = 0;
+    int prometheus_port = 0;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -238,6 +244,8 @@ int main(int argc, char ** argv)
                     peer_heartbeat_ms,
                     backend,
                     fail_op_num,
+                    http_control_port,
+                    prometheus_port,
                     err))
             {
                 std::cerr << err << "\n";
@@ -444,6 +452,36 @@ int main(int argc, char ** argv)
             backend = argv[++i];
             continue;
         }
+        if (arg == "--http-control-port")
+        {
+            if (i + 1 >= argc)
+            {
+                std::cerr << "Missing value for --http-control-port\n";
+                return 2;
+            }
+            http_control_port = std::stoi(argv[++i]);
+            if (http_control_port < 0 || http_control_port > 65535)
+            {
+                std::cerr << "--http-control-port must be between 0 and 65535\n";
+                return 2;
+            }
+            continue;
+        }
+        if (arg == "--prometheus-port")
+        {
+            if (i + 1 >= argc)
+            {
+                std::cerr << "Missing value for --prometheus-port\n";
+                return 2;
+            }
+            prometheus_port = std::stoi(argv[++i]);
+            if (prometheus_port < 0 || prometheus_port > 65535)
+            {
+                std::cerr << "--prometheus-port must be between 0 and 65535\n";
+                return 2;
+            }
+            continue;
+        }
         if (arg == "--fail-op")
         {
             if (i + 1 >= argc)
@@ -481,6 +519,8 @@ int main(int argc, char ** argv)
         << "peers: " << peers << "\n"
         << "peer-heartbeat-ms: " << peer_heartbeat_ms << "\n"
         << "backend: " << backend << "\n"
+        << "http-control-port: " << http_control_port << "\n"
+        << "prometheus-port: " << prometheus_port << "\n"
         << "fail-op: " << fail_op_num << "\n";
 
     ZkProtocolServer::Options options;
@@ -500,6 +540,8 @@ int main(int argc, char ** argv)
     options.ready_file = ready_file;
     options.backend_type = backend;
     options.fail_op_num = fail_op_num;
+    options.http_control_port = http_control_port;
+    options.prometheus_port = prometheus_port;
 
     ZkProtocolServer server(options);
     return server.run();
