@@ -181,4 +181,4 @@ When running with peers (for example `--node-role leader --peers 127.0.0.1:9182`
 Replication transport behavior:
 - Leader prefers delta replication and falls back to snapshot on failure.
 - Follower returns `er` (not `ok`) if delta application fails, so leader can detect failure and retry with snapshot.
-
+- State-changing requests use a 2-phase replication path (`tx_prepare` -> local commit -> `tx_commit`/`tx_abort`) before acknowledging success.

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <limits>
 #include <set>
 #include <unordered_map>
@@ -760,6 +761,8 @@ bool FdbCapiKeeperBackend::commitAtomic()
         return false;
     FDBFuture * f = fdb_transaction_commit(atomic_tr);
     const fdb_error_t err = waitFutureError(f);
+    if (err != 0 && std::getenv("FDBKEEPER_DEBUG_ERRORS"))
+        std::cerr << "[fdb] commitAtomic err=" << err << " msg=" << fdb_get_error(err) << "\n";
     fdb_future_destroy(f);
     fdb_transaction_destroy(atomic_tr);
     atomic_tr = nullptr;
@@ -1458,6 +1461,7 @@ void FdbCapiKeeperBackend::onSessionClosed(int64_t session_id)
 
     std::vector<std::string> to_clear;
     to_clear.reserve(static_cast<size_t>(count));
+    const bool debug_errors = std::getenv("FDBKEEPER_DEBUG_ERRORS") != nullptr;
     for (int i = 0; i < count; ++i)
     {
         const auto & kv = kvs[i];
@@ -1478,6 +1482,8 @@ void FdbCapiKeeperBackend::onSessionClosed(int64_t session_id)
             if (full_key.rfind(key_prefix, 0) != 0)
                 continue;
             const std::string logical_path = full_key.substr(key_prefix.size());
+            if (debug_errors)
+                std::cerr << "[fdb] session-close sid=" << session_id << " queue " << logical_path << "\n";
             to_clear.push_back(logical_path);
         }
     }
@@ -1489,8 +1495,13 @@ void FdbCapiKeeperBackend::onSessionClosed(int64_t session_id)
     for (size_t begin = 0; begin < to_clear.size(); begin += kCleanupBatch)
     {
         const size_t end = std::min(to_clear.size(), begin + kCleanupBatch);
-        (void)runTransactionWithRetry([&](FDBTransaction * txn) -> Error
+        if (debug_errors)
+            std::cerr << "[fdb] session-close sid=" << session_id << " cleanup-batch size=" << (end - begin) << "\n";
+        Error cleanup_err = Error::ZSYSTEMERROR;
+        for (int attempt = 0; attempt < 6; ++attempt)
         {
+            cleanup_err = runTransactionWithRetry([&](FDBTransaction * txn) -> Error
+            {
             bool zx_present = false;
             std::string zx_raw;
             Error e = readValueInTransaction(txn, keyForMeta(key_prefix, "sys:stat:zxid"), zx_present, zx_raw);
@@ -1531,6 +1542,8 @@ void FdbCapiKeeperBackend::onSessionClosed(int64_t session_id)
                     continue;
 
                 ++zx;
+                if (debug_errors)
+                    std::cerr << "[fdb] session-close sid=" << session_id << " clear " << path << "\n";
                 fdb_transaction_clear(txn, reinterpret_cast<const uint8_t *>(key.data()), static_cast<int>(key.size()));
                 const std::string acl_key = keyForMeta(key_prefix, "acl:" + path);
                 const std::string aclv_key = keyForMeta(key_prefix, "aclv:" + path);
@@ -1578,8 +1591,14 @@ void FdbCapiKeeperBackend::onSessionClosed(int64_t session_id)
                 static_cast<int>(zxid_key.size()),
                 reinterpret_cast<const uint8_t *>(zxid_value.data()),
                 static_cast<int>(zxid_value.size()));
-            return Error::ZOK;
-        });
+                return Error::ZOK;
+            });
+            if (cleanup_err == Error::ZOK)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (debug_errors && cleanup_err != Error::ZOK)
+            std::cerr << "[fdb] session-close sid=" << session_id << " cleanup-batch failed err=" << static_cast<int>(cleanup_err) << "\n";
     }
 }
 

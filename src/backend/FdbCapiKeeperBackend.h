@@ -51,7 +51,7 @@ private:
     std::string cluster_file;
     std::string key_prefix = "fdbkeeper-service/";
     int64_t transaction_timeout_ms = 5000;
-    int64_t transaction_retry_limit = 0;
+    int64_t transaction_retry_limit = 10;
 
     FDBDatabase * db = nullptr;
     bool network_started = false;

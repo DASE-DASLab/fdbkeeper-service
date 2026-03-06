@@ -104,6 +104,7 @@ private:
     std::unordered_map<std::string, int64_t> peer_replicated_idx;
     std::atomic<int64_t> replication_next_idx{1};
     std::atomic<bool> replication_force_snapshot{false};
+    std::atomic<int64_t> tx_next_id{1};
     mutable std::mutex watch_mutex;
     mutable std::mutex connections_mutex;
     mutable std::mutex metadata_mutex;
@@ -203,7 +204,17 @@ private:
     bool requestVoteFromPeer(const std::string & endpoint, int64_t term, const std::string & candidate_id, int64_t & peer_term) const;
     bool runElectionRound();
     bool replicateToWriteQuorum();
+    bool replicatePrepareToWriteQuorum(const std::string & txid, const std::vector<std::string> & ops);
+    bool replicateDecisionToWriteQuorum(const std::string & txid, bool commit);
+    void replicateDecisionBestEffort(const std::string & txid, bool commit);
     std::string selfEndpoint() const;
+    bool sendReplication2pcToPeer(
+        const std::string & endpoint,
+        const std::string & mode,
+        const std::string & txid,
+        const std::vector<std::string> * ops) const;
+    static bool applyReplicationDeltaLine(zk::IKeeperBackend & backend, const std::string & decoded, bool & session_meta_updated);
+    static bool applyReplicationDeltaLines(zk::IKeeperBackend & backend, const std::vector<std::string> & decoded_lines, bool & session_meta_updated);
     bool sendReplicationDeltaToPeer(const std::string & endpoint);
     bool sendReplicationSnapshotToPeer(const std::string & endpoint) const;
     void loadPersistedReplicationLog();

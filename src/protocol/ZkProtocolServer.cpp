@@ -859,6 +859,18 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
         int64_t peer_applied = 0;
         if (!parse_i64("term", peer_term) || !parse_i64("commit", peer_commit) || !parse_i64("applied", peer_applied))
             return 1;
+        auto parse_str = [&](const char * key, std::string & out) -> bool
+        {
+            const std::string token = std::string(key) + "=";
+            const auto p = msg.find(token);
+            if (p == std::string::npos)
+                return false;
+            auto end = msg.find(';', p);
+            if (end == std::string::npos)
+                end = msg.size();
+            out = msg.substr(p + token.size(), end - (p + token.size()));
+            return true;
+        };
         std::string mode = "snapshot";
         {
             const std::string token = "mode=";
@@ -876,6 +888,121 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
         // Payload format after header line(s): "n:<path>\t<base64_data>\n"
         if (getNodeRole() == NodeRole::Follower)
         {
+            if (mode == "tx_prepare")
+            {
+                std::string txid;
+                if (!parse_str("txid", txid) || txid.empty())
+                {
+                    static constexpr char kErr[] = "er";
+                    if (!writeExact(client_fd, kErr, sizeof(kErr) - 1))
+                        return 1;
+                    return 0;
+                }
+
+                std::vector<std::string> lines;
+                std::istringstream dss(msg);
+                std::string dline;
+                bool decode_ok = true;
+                while (std::getline(dss, dline))
+                {
+                    if (dline.rfind("d:", 0) != 0)
+                        continue;
+                    std::string decoded;
+                    if (!base64Decode(dline.substr(2), decoded))
+                    {
+                        decode_ok = false;
+                        break;
+                    }
+                    lines.push_back(std::move(decoded));
+                }
+                if (!decode_ok)
+                {
+                    static constexpr char kErr[] = "er";
+                    if (!writeExact(client_fd, kErr, sizeof(kErr) - 1))
+                        return 1;
+                    return 0;
+                }
+
+                std::string pending;
+                for (const auto & line : lines)
+                {
+                    pending += line;
+                    pending.push_back('\n');
+                }
+                const auto w = backend->metaSet("sys:2pc:pending:" + txid, pending);
+                if (w.error != zk::Error::ZOK)
+                {
+                    static constexpr char kErr[] = "er";
+                    if (!writeExact(client_fd, kErr, sizeof(kErr) - 1))
+                        return 1;
+                    return 0;
+                }
+            }
+            else if (mode == "tx_commit")
+            {
+                std::string txid;
+                if (!parse_str("txid", txid) || txid.empty())
+                {
+                    static constexpr char kErr[] = "er";
+                    if (!writeExact(client_fd, kErr, sizeof(kErr) - 1))
+                        return 1;
+                    return 0;
+                }
+                const auto got = backend->metaGet("sys:2pc:pending:" + txid);
+                if (got.error != zk::Error::ZOK)
+                {
+                    static constexpr char kErr[] = "er";
+                    if (!writeExact(client_fd, kErr, sizeof(kErr) - 1))
+                        return 1;
+                    return 0;
+                }
+                if (got.found)
+                {
+                    std::vector<std::string> lines;
+                    std::istringstream pss(got.value);
+                    std::string line;
+                    while (std::getline(pss, line))
+                    {
+                        if (!line.empty())
+                            lines.push_back(line);
+                    }
+
+                    bool apply_ok = backend->beginAtomic();
+                    bool session_meta_updated = false;
+                    if (apply_ok)
+                        apply_ok = applyReplicationDeltaLines(*backend, lines, session_meta_updated);
+                    if (apply_ok)
+                        apply_ok = backend->commitAtomic();
+                    else
+                        (void)backend->rollbackAtomic();
+
+                    if (!apply_ok)
+                    {
+                        static constexpr char kErr[] = "er";
+                        if (!writeExact(client_fd, kErr, sizeof(kErr) - 1))
+                            return 1;
+                        return 0;
+                    }
+
+                    (void)backend->metaDelete("sys:2pc:pending:" + txid);
+                    if (session_meta_updated)
+                        reloadPersistedSessionsAndAuth();
+                }
+            }
+            else if (mode == "tx_abort")
+            {
+                std::string txid;
+                if (!parse_str("txid", txid) || txid.empty())
+                {
+                    static constexpr char kErr[] = "er";
+                    if (!writeExact(client_fd, kErr, sizeof(kErr) - 1))
+                        return 1;
+                    return 0;
+                }
+                (void)backend->metaDelete("sys:2pc:pending:" + txid);
+            }
+            else
+            {
             std::vector<std::pair<std::string, std::string>> replicated_nodes;
             std::vector<std::pair<std::string, std::string>> replicated_meta;
             std::istringstream iss(msg);
@@ -931,7 +1058,7 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
                         if (base64Decode(parts[2], data))
                         {
                             const auto r = backend->create(parts[1], data, false, false, true, 0);
-                            if (r.error != zk::Error::ZOK)
+                            if (r.error != zk::Error::ZOK && r.error != zk::Error::ZNODEEXISTS)
                                 delta_apply_ok = false;
                         }
                         else
@@ -978,7 +1105,7 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
                     else if (parts[0] == "x" && parts.size() == 2)
                     {
                         const auto r = backend->metaDelete(parts[1]);
-                        if (r.error != zk::Error::ZOK)
+                        if (r.error != zk::Error::ZOK && r.error != zk::Error::ZNONODE)
                             delta_apply_ok = false;
                         if (parts[1].rfind("sys:session:", 0) == 0 || parts[1].rfind("sys:session_auth:", 0) == 0)
                             session_meta_updated = true;
@@ -1050,6 +1177,7 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
                 for (const auto & [meta_key, meta_val] : replicated_meta)
                     (void)backend->metaSet(meta_key, meta_val);
                 reloadPersistedSessionsAndAuth();
+            }
             }
         }
 
@@ -1760,8 +1888,14 @@ int ZkProtocolServer::serveConnection(int client_fd, std::string client_ip)
         if (rc != 0)
             return rc;
 
-        if (!response.empty() && !sendFrameToSession(session_id, response))
-            return 1;
+        if (!response.empty())
+        {
+            const bool sent = should_close
+                ? writeExact(client_fd, response.data(), response.size())
+                : sendFrameToSession(session_id, response);
+            if (!sent)
+                return 1;
+        }
 
         for (const auto & frame : watch_notifications)
         {
@@ -1791,6 +1925,18 @@ int ZkProtocolServer::handleRequestPacket(
 
     if (!session_manager.hasSession(session_id))
     {
+        if (packet.size() >= 8)
+        {
+            const int32_t xid = readI32BE(packet.data());
+            std::vector<uint8_t> frame;
+            frame.reserve(4 + 16);
+            appendI32(frame, 16);
+            appendI32(frame, xid);
+            appendI64(frame, 0);
+            appendI32(frame, static_cast<int32_t>(zk::Error::ZSESSIONEXPIRED));
+            response.swap(frame);
+            total_errors.fetch_add(1);
+        }
         should_close = true;
         return 0;
     }
@@ -1816,10 +1962,14 @@ int ZkProtocolServer::handleRequestPacket(
     std::vector<uint8_t> payload;
     zk::Error error = zk::Error::ZOK;
     const bool state_changing_op = isStateChangingOp(opnum);
-    const bool atomic_single_write = state_changing_op && opnum != kOpMulti;
+    // Keep single-op writes atomic so failed 2PC prepare can roll back locally.
+    const bool atomic_single_write = true;
     bool atomic_single_started = false;
     bool atomic_multi_started = false;
     bool atomic_multi_defer_commit = false;
+    std::string two_phase_txid;
+    bool two_phase_prepare_ok = false;
+    const bool debug_errors = std::getenv("FDBKEEPER_DEBUG_ERRORS") != nullptr;
     size_t replication_log_mark_size = 0;
     int64_t replication_log_mark_next = 0;
     bool replication_log_marked = false;
@@ -1913,6 +2063,19 @@ int ZkProtocolServer::handleRequestPacket(
         auto mg = backend->metaGet(acl_meta_key(path));
         if (mg.error != zk::Error::ZOK)
             return mg.error;
+        if (mg.found)
+        {
+            // If node data is already gone, ignore stale ACL metadata and fall back
+            // to default ACL so read paths can return ZNONODE instead of ZNOAUTH.
+            const auto ex = backend->exists(path);
+            if (ex.error != zk::Error::ZOK && ex.error != zk::Error::ZNONODE)
+                return ex.error;
+            if (ex.error == zk::Error::ZNONODE)
+            {
+                acl_out = default_acl();
+                return zk::Error::ZOK;
+            }
+        }
         if (!mg.found || mg.value.empty())
         {
             acl_out = default_acl();
@@ -2205,8 +2368,7 @@ int ZkProtocolServer::handleRequestPacket(
         if (!is_read_only_op(opnum))
             error = zk::Error::ZNOTREADONLY;
     }
-    if (error == zk::Error::ZOK && isStateChangingOp(opnum) && opnum != kOpReconfig && getNodeRole() == NodeRole::Leader && !hasWriteQuorum())
-        error = zk::Error::ZCONNECTIONLOSS;
+    // Quorum/availability is decided by the bounded 2PC prepare/decision rounds below.
 
     if (error != zk::Error::ZOK)
     {
@@ -2579,12 +2741,22 @@ int ZkProtocolServer::handleRequestPacket(
         else
         {
             const bool watch = packet[off] != 0;
-            error = check_acl_permission(session_id, path, kPermRead);
-            const bool acl_ok = (error == zk::Error::ZOK);
-            if (acl_ok)
+            auto r = backend->exists(path);
+            if (r.error == zk::Error::ZOK && r.stat.ephemeralOwner != 0 && !session_manager.hasSession(r.stat.ephemeralOwner))
             {
-                auto r = backend->exists(path);
-                error = r.error;
+                backend->onSessionClosed(r.stat.ephemeralOwner);
+                r = backend->exists(path);
+            }
+            error = r.error;
+            if (error == zk::Error::ZNONODE)
+            {
+                // Missing node should stay ZNONODE even if stale ACL metadata exists.
+                if (watch)
+                    registerDataWatch(session_id, path);
+            }
+            else if (error == zk::Error::ZOK)
+            {
+                error = check_acl_permission(session_id, path, kPermRead);
                 if (error == zk::Error::ZOK)
                 {
                     auto pe = patch_stat_aversion(path, r.stat);
@@ -2593,11 +2765,9 @@ int ZkProtocolServer::handleRequestPacket(
                     else
                         error = pe;
                 }
+                if (watch && error == zk::Error::ZOK)
+                    registerDataWatch(session_id, path);
             }
-            // ZooKeeper-compatible behavior: exists-watch can be set on present or absent nodes,
-            // but only after ACL check succeeds.
-            if (watch && acl_ok && (error == zk::Error::ZOK || error == zk::Error::ZNONODE))
-                registerDataWatch(session_id, path);
         }
     }
     else if (opnum == kOpGet)
@@ -2608,11 +2778,16 @@ int ZkProtocolServer::handleRequestPacket(
         else
         {
             const bool watch = packet[off] != 0;
-            error = check_acl_permission(session_id, path, kPermRead);
+            auto r = backend->get(path);
+            if (r.error == zk::Error::ZOK && r.stat.ephemeralOwner != 0 && !session_manager.hasSession(r.stat.ephemeralOwner))
+            {
+                backend->onSessionClosed(r.stat.ephemeralOwner);
+                r = backend->get(path);
+            }
+            error = r.error;
             if (error == zk::Error::ZOK)
             {
-                auto r = backend->get(path);
-                error = r.error;
+                error = check_acl_permission(session_id, path, kPermRead);
                 if (error == zk::Error::ZOK)
                 {
                     auto pe = patch_stat_aversion(path, r.stat);
@@ -3927,72 +4102,11 @@ int ZkProtocolServer::handleRequestPacket(
         error = zk::Error::ZUNIMPLEMENTED;
     }
 
-    if (error == zk::Error::ZOK && getNodeRole() == NodeRole::Leader && state_changing_op)
+    if (error == zk::Error::ZSYSTEMERROR && state_changing_op && getNodeRole() == NodeRole::Leader && options.fail_op_num == 0)
     {
-        if (!replicateToWriteQuorum())
-        {
-            if (atomic_multi_defer_commit && atomic_multi_started)
-            {
-                (void)backend->rollbackAtomic();
-                atomic_multi_started = false;
-                atomic_multi_defer_commit = false;
-            }
-            if (atomic_single_started)
-            {
-                (void)backend->rollbackAtomic();
-                atomic_single_started = false;
-            }
-            rollback_replication_log_to_mark();
-            pending_watch_events.clear();
-            payload.clear();
+        const auto peers = getPeerEndpointsSnapshot();
+        if (!peers.empty())
             error = zk::Error::ZCONNECTIONLOSS;
-        }
-    }
-
-    if (error == zk::Error::ZOK)
-    {
-        if (atomic_multi_defer_commit && atomic_multi_started)
-        {
-            if (!backend->commitAtomic())
-            {
-                error = zk::Error::ZCONNECTIONLOSS;
-                rollback_replication_log_to_mark();
-                pending_watch_events.clear();
-                payload.clear();
-                if (getNodeRole() == NodeRole::Leader)
-                    replication_force_snapshot.store(true);
-            }
-            atomic_multi_started = false;
-            atomic_multi_defer_commit = false;
-        }
-        if (error == zk::Error::ZOK && atomic_single_started)
-        {
-            if (!backend->commitAtomic())
-            {
-                error = zk::Error::ZCONNECTIONLOSS;
-                rollback_replication_log_to_mark();
-                pending_watch_events.clear();
-                payload.clear();
-                if (getNodeRole() == NodeRole::Leader)
-                    replication_force_snapshot.store(true);
-            }
-            atomic_single_started = false;
-        }
-    }
-    else
-    {
-        if (atomic_multi_started)
-        {
-            (void)backend->rollbackAtomic();
-            atomic_multi_started = false;
-            atomic_multi_defer_commit = false;
-        }
-        if (atomic_single_started)
-        {
-            (void)backend->rollbackAtomic();
-            atomic_single_started = false;
-        }
-        rollback_replication_log_to_mark();
     }
 
     if (error == zk::Error::ZOK && getNodeRole() == NodeRole::Leader)
@@ -4092,6 +4206,120 @@ int ZkProtocolServer::handleRequestPacket(
         }
     }
 
+    if (error == zk::Error::ZOK && getNodeRole() == NodeRole::Leader && state_changing_op)
+    {
+        std::vector<std::string> tx_ops;
+        if (replication_log_marked)
+        {
+            std::lock_guard lock(replication_mutex);
+            for (const auto & e : replication_log)
+            {
+                if (e.idx >= replication_log_mark_next)
+                    tx_ops.push_back(e.line);
+            }
+        }
+
+        two_phase_txid = std::to_string(current_term.load()) + "-" + std::to_string(tx_next_id.fetch_add(1));
+        const std::string coord_key = "sys:2pc:coord:" + two_phase_txid;
+        (void)backend->metaSet(coord_key, "prepared");
+
+        if (!replicatePrepareToWriteQuorum(two_phase_txid, tx_ops))
+        {
+            if (atomic_multi_defer_commit && atomic_multi_started)
+            {
+                (void)backend->rollbackAtomic();
+                atomic_multi_started = false;
+                atomic_multi_defer_commit = false;
+            }
+            if (atomic_single_started)
+            {
+                (void)backend->rollbackAtomic();
+                atomic_single_started = false;
+            }
+            rollback_replication_log_to_mark();
+            pending_watch_events.clear();
+            payload.clear();
+            (void)backend->metaSet(coord_key, "aborted");
+            replicateDecisionBestEffort(two_phase_txid, false);
+            (void)backend->metaDelete(coord_key);
+            if (debug_errors)
+                std::cerr << "[err] xid=" << xid << " op=" << opnum << " txid=" << two_phase_txid << " reason=prepare_quorum_failed\n";
+            error = zk::Error::ZCONNECTIONLOSS;
+        }
+        else
+        {
+            two_phase_prepare_ok = true;
+        }
+    }
+
+    if (error == zk::Error::ZOK)
+    {
+        if (atomic_multi_defer_commit && atomic_multi_started)
+        {
+            if (!backend->commitAtomic())
+            {
+                if (debug_errors)
+                    std::cerr << "[err] xid=" << xid << " op=" << opnum << " txid=" << two_phase_txid << " reason=commit_atomic_multi_failed\n";
+                error = zk::Error::ZCONNECTIONLOSS;
+                rollback_replication_log_to_mark();
+                pending_watch_events.clear();
+                payload.clear();
+                if (getNodeRole() == NodeRole::Leader)
+                    replication_force_snapshot.store(true);
+            }
+            atomic_multi_started = false;
+            atomic_multi_defer_commit = false;
+        }
+        if (error == zk::Error::ZOK && atomic_single_started)
+        {
+            if (!backend->commitAtomic())
+            {
+                if (debug_errors)
+                    std::cerr << "[err] xid=" << xid << " op=" << opnum << " txid=" << two_phase_txid << " reason=commit_atomic_single_failed\n";
+                error = zk::Error::ZCONNECTIONLOSS;
+                rollback_replication_log_to_mark();
+                pending_watch_events.clear();
+                payload.clear();
+                if (getNodeRole() == NodeRole::Leader)
+                    replication_force_snapshot.store(true);
+            }
+            atomic_single_started = false;
+        }
+
+        if (error == zk::Error::ZOK && getNodeRole() == NodeRole::Leader && state_changing_op && two_phase_prepare_ok)
+        {
+            const std::string coord_key = "sys:2pc:coord:" + two_phase_txid;
+            (void)backend->metaSet(coord_key, "committed");
+            if (!replicateDecisionToWriteQuorum(two_phase_txid, true))
+            {
+                pending_watch_events.clear();
+                payload.clear();
+                if (debug_errors)
+                    std::cerr << "[err] xid=" << xid << " op=" << opnum << " txid=" << two_phase_txid << " reason=decision_quorum_failed\n";
+                error = zk::Error::ZCONNECTIONLOSS;
+            }
+            else
+            {
+                (void)backend->metaDelete(coord_key);
+            }
+        }
+    }
+    else
+    {
+        if (atomic_multi_started)
+        {
+            (void)backend->rollbackAtomic();
+            atomic_multi_started = false;
+            atomic_multi_defer_commit = false;
+        }
+        if (atomic_single_started)
+        {
+            (void)backend->rollbackAtomic();
+            atomic_single_started = false;
+        }
+        rollback_replication_log_to_mark();
+    }
+
     const int64_t zx = (error == zk::Error::ZOK) ? nextResponseZxid() : 0;
 
     std::vector<uint8_t> frame;
@@ -4161,15 +4389,9 @@ int ZkProtocolServer::handleRequestPacket(
 
     if (error == zk::Error::ZOK && isStateChangingOp(opnum) && getNodeRole() != NodeRole::Follower)
     {
-        bool committed = true;
-        if (getNodeRole() == NodeRole::Leader)
-            committed = replicateToWriteQuorum();
-        if (committed)
-        {
-            const auto idx = commit_index.fetch_add(1) + 1;
-            last_applied.store(idx);
-            persistConsensusState();
-        }
+        const auto idx = commit_index.fetch_add(1) + 1;
+        last_applied.store(idx);
+        persistConsensusState();
     }
 
     if (getNodeRole() == NodeRole::Leader)
@@ -4897,6 +5119,80 @@ bool ZkProtocolServer::isReadOnlyMode() const
     return options.read_only || getNodeRole() == NodeRole::Follower;
 }
 
+bool ZkProtocolServer::applyReplicationDeltaLine(zk::IKeeperBackend & backend_, const std::string & decoded, bool & session_meta_updated)
+{
+    std::vector<std::string> parts;
+    size_t st = 0;
+    while (true)
+    {
+        const auto tab = decoded.find('\t', st);
+        if (tab == std::string::npos)
+        {
+            parts.push_back(decoded.substr(st));
+            break;
+        }
+        parts.push_back(decoded.substr(st, tab - st));
+        st = tab + 1;
+    }
+    if (parts.empty())
+        return true;
+
+    if (parts[0] == "c" && parts.size() == 3)
+    {
+        std::string data;
+        if (!base64Decode(parts[2], data))
+            return false;
+        const auto r = backend_.create(parts[1], data, false, false, true, 0);
+        return r.error == zk::Error::ZOK || r.error == zk::Error::ZNODEEXISTS;
+    }
+    if (parts[0] == "s" && parts.size() == 3)
+    {
+        std::string data;
+        if (!base64Decode(parts[2], data))
+            return false;
+        const auto r = backend_.set(parts[1], data, -1);
+        return r.error == zk::Error::ZOK;
+    }
+    if (parts[0] == "r" && parts.size() == 2)
+    {
+        const auto r = backend_.remove(parts[1], -1);
+        return r.error == zk::Error::ZOK || r.error == zk::Error::ZNONODE;
+    }
+    if (parts[0] == "m" && parts.size() == 3)
+    {
+        std::string value;
+        if (!base64Decode(parts[2], value))
+            return false;
+        const auto r = backend_.metaSet(parts[1], value);
+        if (r.error != zk::Error::ZOK)
+            return false;
+        if (parts[1].rfind("sys:session:", 0) == 0 || parts[1].rfind("sys:session_auth:", 0) == 0)
+            session_meta_updated = true;
+        return true;
+    }
+    if (parts[0] == "x" && parts.size() == 2)
+    {
+        const auto r = backend_.metaDelete(parts[1]);
+        if (r.error != zk::Error::ZOK && r.error != zk::Error::ZNONODE)
+            return false;
+        if (parts[1].rfind("sys:session:", 0) == 0 || parts[1].rfind("sys:session_auth:", 0) == 0)
+            session_meta_updated = true;
+        return true;
+    }
+    return false;
+}
+
+bool ZkProtocolServer::applyReplicationDeltaLines(zk::IKeeperBackend & backend_, const std::vector<std::string> & decoded_lines, bool & session_meta_updated)
+{
+    session_meta_updated = false;
+    for (const auto & line : decoded_lines)
+    {
+        if (!applyReplicationDeltaLine(backend_, line, session_meta_updated))
+            return false;
+    }
+    return true;
+}
+
 bool ZkProtocolServer::hasWriteQuorum()
 {
     if (getNodeRole() != NodeRole::Leader)
@@ -4959,6 +5255,81 @@ bool ZkProtocolServer::replicateToWriteQuorum()
     }
     replication_force_snapshot.store(false);
     return true;
+}
+
+bool ZkProtocolServer::replicatePrepareToWriteQuorum(const std::string & txid, const std::vector<std::string> & ops)
+{
+    if (getNodeRole() != NodeRole::Leader)
+        return true;
+    const auto peers = getPeerEndpointsSnapshot();
+    if (peers.empty())
+        return true;
+
+    const int64_t total_nodes = 1 + static_cast<int64_t>(peers.size());
+    const int64_t required = (total_nodes / 2) + 1;
+    std::unordered_set<std::string> acked;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (true)
+    {
+        for (const auto & ep : peers)
+        {
+            if (acked.contains(ep))
+                continue;
+            if (sendReplication2pcToPeer(ep, "tx_prepare", txid, &ops))
+                acked.insert(ep);
+        }
+        const int64_t ok_nodes = 1 + static_cast<int64_t>(acked.size()); // self + acked peers
+        if (ok_nodes >= required)
+            return true;
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
+bool ZkProtocolServer::replicateDecisionToWriteQuorum(const std::string & txid, bool commit)
+{
+    if (getNodeRole() != NodeRole::Leader)
+        return true;
+    const auto peers = getPeerEndpointsSnapshot();
+    if (peers.empty())
+        return true;
+
+    const int64_t total_nodes = 1 + static_cast<int64_t>(peers.size());
+    const int64_t required = (total_nodes / 2) + 1;
+    const std::string mode = commit ? "tx_commit" : "tx_abort";
+    std::unordered_set<std::string> acked;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (true)
+    {
+        for (const auto & ep : peers)
+        {
+            if (acked.contains(ep))
+                continue;
+            if (sendReplication2pcToPeer(ep, mode, txid, nullptr))
+                acked.insert(ep);
+        }
+        const int64_t ok_nodes = 1 + static_cast<int64_t>(acked.size()); // self + acked peers
+        if (ok_nodes >= required)
+            return true;
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
+void ZkProtocolServer::replicateDecisionBestEffort(const std::string & txid, bool commit)
+{
+    if (getNodeRole() != NodeRole::Leader)
+        return;
+    const auto peers = getPeerEndpointsSnapshot();
+    if (peers.empty())
+        return;
+    const std::string mode = commit ? "tx_commit" : "tx_abort";
+    for (const auto & ep : peers)
+        (void)sendReplication2pcToPeer(ep, mode, txid, nullptr);
 }
 
 bool ZkProtocolServer::isStateChangingOp(int32_t opnum)
@@ -5686,6 +6057,99 @@ bool ZkProtocolServer::runElectionRound()
         return true;
     }
     return false;
+}
+
+bool ZkProtocolServer::sendReplication2pcToPeer(
+    const std::string & endpoint,
+    const std::string & mode,
+    const std::string & txid,
+    const std::vector<std::string> * ops) const
+{
+    const bool debug_2pc = std::getenv("FDBKEEPER_DEBUG_2PC") != nullptr;
+    const auto pos = endpoint.rfind(':');
+    if (pos == std::string::npos || pos == 0 || pos + 1 >= endpoint.size())
+        return false;
+    const std::string host = endpoint.substr(0, pos);
+    int port = 0;
+    try
+    {
+        port = std::stoi(endpoint.substr(pos + 1));
+    }
+    catch (...)
+    {
+        return false;
+    }
+    if (port <= 0 || port > 65535)
+        return false;
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+    {
+        if (debug_2pc)
+            std::cerr << "[2pc] socket failed mode=" << mode << " txid=" << txid << " peer=" << endpoint << " errno=" << errno << "\n";
+        return false;
+    }
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 700 * 1000;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1)
+    {
+        if (debug_2pc)
+            std::cerr << "[2pc] inet_pton failed mode=" << mode << " txid=" << txid << " peer=" << endpoint << "\n";
+        ::close(fd);
+        return false;
+    }
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+    {
+        if (debug_2pc)
+            std::cerr << "[2pc] connect failed mode=" << mode << " txid=" << txid << " peer=" << endpoint << " errno=" << errno << "\n";
+        ::close(fd);
+        return false;
+    }
+
+    uint8_t cmd[4]{};
+    writeU32BE(cmd, kRplgCmd);
+    if (!writeExact(fd, cmd, sizeof(cmd)))
+    {
+        if (debug_2pc)
+            std::cerr << "[2pc] write cmd failed mode=" << mode << " txid=" << txid << " peer=" << endpoint << "\n";
+        ::close(fd);
+        return false;
+    }
+
+    std::string payload =
+        "term=" + std::to_string(current_term.load()) + ";"
+        + "commit=" + std::to_string(commit_index.load()) + ";"
+        + "applied=" + std::to_string(last_applied.load()) + ";"
+        + "mode=" + mode + ";"
+        + "txid=" + txid + ";\n";
+    if (ops)
+    {
+        for (const auto & op : *ops)
+            payload += "d:" + base64Encode(op) + "\n";
+    }
+
+    uint8_t len_buf[4]{};
+    writeI32BE(len_buf, static_cast<int32_t>(payload.size()));
+    if (!writeExact(fd, len_buf, sizeof(len_buf)) || !writeExact(fd, payload.data(), payload.size()))
+    {
+        if (debug_2pc)
+            std::cerr << "[2pc] write payload failed mode=" << mode << " txid=" << txid << " peer=" << endpoint << "\n";
+        ::close(fd);
+        return false;
+    }
+    char ack[2]{};
+    const bool ok = readExact(fd, ack, sizeof(ack)) && ack[0] == 'o' && ack[1] == 'k';
+    if (!ok && debug_2pc)
+        std::cerr << "[2pc] bad ack mode=" << mode << " txid=" << txid << " peer=" << endpoint << " ack0=" << static_cast<int>(ack[0]) << " ack1=" << static_cast<int>(ack[1]) << "\n";
+    ::close(fd);
+    return ok;
 }
 
 bool ZkProtocolServer::sendReplicationSnapshotToPeer(const std::string & endpoint) const

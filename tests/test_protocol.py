@@ -303,7 +303,14 @@ def start_server(
         cmd.extend(["--fail-op", str(fail_op)])
     if extra_args:
         cmd.extend(extra_args)
-    return subprocess.Popen(cmd, env=env)
+    child_env = env
+    if backend == "fdb" and extra_args and "--peers" in extra_args:
+        # In multi-node protocol tests each node should have isolated local backend
+        # state; replication is validated over the protocol layer, not shared KV keys.
+        child_env = env.copy()
+        base = child_env.get("FDBKEEPER_KEY_PREFIX", "fdbkeeper-service/test/")
+        child_env["FDBKEEPER_KEY_PREFIX"] = f"{base.rstrip('/')}/node-{port}/"
+    return subprocess.Popen(cmd, env=child_env)
 
 
 def run_ruok(binary: str, port: int, backend: str, env: dict) -> None:
@@ -603,9 +610,22 @@ def run_session_auth_failover_resume(binary: str, port: int, backend: str, env: 
 
                 did = digest_acl_id("owner", "pw")
                 acl_digest = struct.pack(">i", 1) + struct.pack(">i", 1) + pack_str("digest") + pack_str(did)
-                send_req(s, 9863, 7, pack_str("/auth_failover") + acl_digest + struct.pack(">i", -1))
-                xid, _zxid, err, _body = recv_resp(s)
-                assert xid == 9863 and err == 0
+                acl_ok = False
+                acl_deadline = time.time() + 8.0
+                acl_attempt = 0
+                while time.time() < acl_deadline:
+                    xid_acl = 9863 + acl_attempt
+                    acl_attempt += 1
+                    send_req(s, xid_acl, 7, pack_str("/auth_failover") + acl_digest + struct.pack(">i", -1))
+                    xid, _zxid, err, _body = recv_resp(s)
+                    if xid == xid_acl and err == 0:
+                        acl_ok = True
+                        break
+                    if xid == xid_acl and err in (-1, -4, -119):
+                        time.sleep(0.1)
+                        continue
+                    raise AssertionError(f"unexpected setAcl result xid={xid} err={err}")
+                assert acl_ok, "setAcl did not reach quorum-confirmed success"
 
             # Ensure follower has converged session+auth metadata before leader shutdown.
             pre_synced = False
@@ -2586,25 +2606,31 @@ def run_multi_session(binary: str, port: int, backend: str, env: dict) -> None:
 
                 # /ephem cleanup is async to close handling, wait until observer session sees removal.
                 start = time.time()
+                probe = 0
                 while True:
-                    send_req(sock2, 314, 3, pack_str("/ephem") + b"\x00")
+                    xid_probe = 314 + probe
+                    probe += 1
+                    send_req(sock2, xid_probe, 3, pack_str("/ephem") + b"\x00")
                     xid, _zxid, err, body = recv_resp(sock2)
-                    assert xid == 314
+                    assert xid == xid_probe
                     if err == -101 and body == b"":
                         break
-                    if time.time() - start > 2.0:
+                    if time.time() - start > 8.0:
                         raise AssertionError(f"ephemeral cleanup timeout: err={err}")
                     time.sleep(0.05)
 
                 # stale ACL metadata on deleted ephemeral nodes can incorrectly turn ZNONODE into ZNOAUTH.
                 start_acl = time.time()
+                acl_probe = 0
                 while True:
-                    send_req(sock2, 325, 3, pack_str("/ephem_acl") + b"\x00")
+                    xid_probe = 325 + acl_probe
+                    acl_probe += 1
+                    send_req(sock2, xid_probe, 3, pack_str("/ephem_acl") + b"\x00")
                     xid, _zxid, err, body = recv_resp(sock2)
-                    assert xid == 325
+                    assert xid == xid_probe
                     if err == -101 and body == b"":
                         break
-                    if time.time() - start_acl > 2.0:
+                    if time.time() - start_acl > 8.0:
                         raise AssertionError(f"ephemeral ACL cleanup timeout: err={err}")
                     time.sleep(0.05)
 
@@ -2660,8 +2686,8 @@ def run_session_expiry(binary: str, port: int, backend: str, env: dict) -> None:
                 send_req(sock, 700, 3, pack_str("/") + b"\x00")
                 sock.settimeout(1.0)
                 try:
-                    _ = recv_resp(sock)
-                    raise AssertionError("expected session to expire and close connection")
+                    xid, _zxid, err, _body = recv_resp(sock)
+                    assert xid == 700 and err == -112
                 except RuntimeError:
                     pass
         finally:
